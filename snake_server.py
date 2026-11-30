@@ -404,18 +404,56 @@ class SnakeServer:
                     self._enqueue_tcp(other_addr, msg_line)
             return
 
+        if cmd == "SPECTATE":
+            if c.addr not in udp_chat_server.sessions:
+                self._enqueue_tcp(c.addr, reply("ERR|3|Chưa đăng nhập hoặc sai trạng thái"))
+                return
+            gs = self.addr_to_game.get(c.addr)
+            if gs is None:
+                self._enqueue_tcp(c.addr, reply("ERR|3|Bạn chưa vào trận"))
+                return
+            if gs.player_id < protocol.MAX_PLAYERS:
+                self._record_player_score(gs)
+                self.engine.remove_player(gs.player_id)
+                gs.player_id = 255
+                gs.needs_full_state = True
+                self._enqueue_tcp(c.addr, reply(f"TOKEN|{gs.token:016x}|{self.udp_port}|255"))
+                self._enqueue_tcp(c.addr, self._roster_payload())
+                self._enqueue_tcp(c.addr, reply("OK|Đã chuyển sang chế độ xem"))
+                self._broadcast_tcp(f"SYS|{gs.name} chuyển sang xem trận", exclude=c.addr)
+                self._broadcast_tcp(self._roster_payload(), exclude=c.addr)
+            else:
+                self._enqueue_tcp(c.addr, reply(f"TOKEN|{gs.token:016x}|{self.udp_port}|255"))
+                self._enqueue_tcp(c.addr, reply("OK|Đang ở chế độ xem"))
+            return
+
         if cmd == "RESPAWN":
             if c.addr not in udp_chat_server.sessions:
                 self._enqueue_tcp(c.addr, reply("ERR|3|Chưa đăng nhập hoặc sai trạng thái"))
                 return
             gs = self.addr_to_game.get(c.addr)
-            if gs is None or gs.player_id >= protocol.MAX_PLAYERS:
-                self._enqueue_tcp(c.addr, reply("ERR|3|Không phải người chơi trong trận"))
+            if gs is None:
+                self._enqueue_tcp(c.addr, reply("ERR|3|Chưa vào trận"))
+                return
+            if gs.player_id == 255:
+                try:
+                    new_pid = self.engine.add_player(gs.name, team=gs.team)
+                except ValueError:
+                    self._enqueue_tcp(c.addr, reply("ERR|8|Phòng đã đủ 16 người chơi"))
+                    return
+                gs.player_id = new_pid
+                gs.score_recorded = False
+                gs.needs_full_state = True
+                self._enqueue_tcp(c.addr, reply(f"TOKEN|{gs.token:016x}|{self.udp_port}|{new_pid}"))
+                self._enqueue_tcp(c.addr, self._roster_payload())
+                self._enqueue_tcp(c.addr, reply("OK|Sẵn sàng hồi sinh"))
+                self._broadcast_tcp(f"SYS|{gs.name} quay lại sân chơi", exclude=c.addr)
+                self._broadcast_tcp(self._roster_payload(), exclude=c.addr)
                 return
             if self.engine.request_respawn(gs.player_id):
                 self._enqueue_tcp(c.addr, reply("OK|Sẵn sàng hồi sinh"))
             else:
-                self._enqueue_tcp(c.addr, reply("ERR|3|Chưa đến lúc hồi sinh"))
+                self._enqueue_tcp(c.addr, reply("ERR|3|Bạn đang còn sống"))
             return
 
         if cmd == "QUIT" and not payload:

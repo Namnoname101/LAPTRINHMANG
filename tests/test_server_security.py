@@ -202,19 +202,32 @@ class TestSnakeServerSecurity(unittest.TestCase):
             srv_small.shutdown()
             t_small.join(timeout=3.0)
 
-        # Verify RESPAWN lock (<10 ticks) and success (>=10 ticks)
-        tcp, buf, _, _, pid = self._join_tcp("Respawner")
+        # Verify RESPAWN when alive -> ERR|3; when dead -> instant OK; SPECTATE releases slot & RESPAWN rejoins
+        tcp, buf, tok, uport, pid = self._join_tcp("Respawner")
+        tcp.sendall(b"RESPAWN\n")
+        err_alive = _recv_until_prefix(tcp, buf, "ERR|3|")
+        self.assertTrue(err_alive.startswith("ERR|3|"))
+
         s = self.srv.engine.snakes[pid]
         s.alive = False
         s.body = []
-        s.respawn_ticks = 28  # only 2 ticks elapsed (<10)
-        tcp.sendall(b"RESPAWN\n")
-        err_r = _recv_until_prefix(tcp, buf, "ERR|3|")
-        self.assertTrue(err_r.startswith("ERR|3|"))
-        s.respawn_ticks = 15  # 15 ticks elapsed (>=10)
         tcp.sendall(b"RESPAWN\n")
         ok_r = _recv_until_prefix(tcp, buf, "OK|")
         self.assertIn("hồi sinh", ok_r)
+        self.assertTrue(self.srv.engine.snakes[pid].alive)
+
+        # Switch to SPECTATE mid-match -> releases player slot, gets TOKEN|...|255
+        tcp.sendall(b"SPECTATE\n")
+        tok_spec = _recv_until_prefix(tcp, buf, "TOKEN|")
+        self.assertTrue(tok_spec.endswith("|255"))
+        self.assertNotIn(pid, self.srv.engine.snakes)
+
+        # From SPECTATE, send RESPAWN -> rejoins arena with valid pid 0..15
+        tcp.sendall(b"RESPAWN\n")
+        tok_back = _recv_until_prefix(tcp, buf, "TOKEN|")
+        new_pid = int(tok_back.split("|")[3])
+        self.assertTrue(0 <= new_pid < 16)
+        self.assertIn(new_pid, self.srv.engine.snakes)
         tcp.close()
 
     def test_team_join_team_chat_and_state_items(self):

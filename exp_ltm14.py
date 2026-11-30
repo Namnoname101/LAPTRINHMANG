@@ -118,13 +118,21 @@ def run_single_trial(host: str, port: int, udp_port: int | None, bots_count: int
         def bot_loop(idx: int, client: snake_net.SnakeClientNet):
             local_rng = random.Random(500 + idx)
             last_sent_tick = -1
+            last_respawn = 0.0
             while not stop_bots.is_set():
                 _, curr, _, metrics = client.render_snapshot()
-                if curr is not None and metrics["tick"] != last_sent_tick and client.player_id is not None:
-                    last_sent_tick = metrics["tick"]
-                    d = _choose_bot_direction(curr, client.player_id, local_rng)
-                    if d is not None:
-                        client.send_input(d)
+                if curr is not None and client.player_id is not None:
+                    me = (curr.get("snakes") or {}).get(client.player_id)
+                    if me is not None and not me.get("alive"):
+                        now = time.monotonic()
+                        if now - last_respawn >= 0.4:
+                            client.request_respawn()
+                            last_respawn = now
+                    elif metrics["tick"] != last_sent_tick:
+                        last_sent_tick = metrics["tick"]
+                        d = _choose_bot_direction(curr, client.player_id, local_rng)
+                        if d is not None:
+                            client.send_input(d)
                 stop_bots.wait(0.04)
 
         bot_threads = [threading.Thread(target=bot_loop, args=(i, c), daemon=True) for i, c in enumerate(clients)]

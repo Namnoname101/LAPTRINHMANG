@@ -253,7 +253,20 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
     hud_left.pack(side="left")
 
     tk.Label(hud_left, text=f"{net.name}", bg=BG_PANEL, fg=FG_TEXT, font=("Segoe UI", 11, "bold")).pack(side="left")
-    tk.Label(hud_left, text=f" {role_text} ", bg=BG_CARD, fg=role_color, font=("Segoe UI", 9, "bold"), padx=6, pady=2).pack(side="left", padx=(8, 12))
+    role_badge = tk.Label(hud_left, text=f" {role_text} ", bg=BG_CARD, fg=role_color, font=("Segoe UI", 9, "bold"), padx=6, pady=2)
+    role_badge.pack(side="left", padx=(8, 10))
+
+    def on_rejoin_click():
+        net.request_respawn()
+        canvas.focus_set()
+
+    btn_rejoin = tk.Button(
+        hud_left, text="Vào chơi lại", command=on_rejoin_click,
+        bg="#16A34A", fg=FG_TEXT, activebackground="#15803D", activeforeground=FG_TEXT,
+        font=("Segoe UI", 9, "bold"), relief="flat", padx=10, pady=2, cursor="hand2",
+    )
+    if net.spectate:
+        btn_rejoin.pack(side="left", padx=(0, 10))
 
     status_lbl = tk.Label(hud_left, text="Đang kết nối luồng UDP...", bg=BG_PANEL, fg=FG_MUTED, font=("Segoe UI", 10))
     status_lbl.pack(side="left")
@@ -280,6 +293,51 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
     arena_wrap.pack(side="left", fill="none", expand=False)
     canvas = tk.Canvas(arena_wrap, width=ARENA_W, height=ARENA_H, bg=BG_ARENA, highlightthickness=0)
     canvas.pack()
+
+    # Non-blocking Death Confirmation Overlay Card (centered on arena_wrap)
+    death_card = tk.Frame(arena_wrap, bg="#0F172A", padx=24, pady=18, highlightthickness=2, highlightbackground="#F59E0B")
+    tk.Label(death_card, text="BẠN ĐÃ BỊ HẠ!", bg="#0F172A", fg="#FBBF24", font=("Segoe UI", 14, "bold")).pack()
+    death_score_lbl = tk.Label(death_card, text="Bạn có muốn chơi lại ngay không?", bg="#0F172A", fg="#E2E8F0", font=("Segoe UI", 10))
+    death_score_lbl.pack(pady=(4, 14))
+    death_btns = tk.Frame(death_card, bg="#0F172A")
+    death_btns.pack()
+
+    death_card_visible = False
+    rejoin_btn_visible = bool(net.spectate)
+
+    def _hide_death_card():
+        nonlocal death_card_visible
+        if death_card_visible:
+            death_card.place_forget()
+            death_card_visible = False
+
+    def _show_death_card(score_val: int):
+        nonlocal death_card_visible
+        death_score_lbl.configure(text=f"Điểm của bạn: {score_val} · Bạn có muốn chơi lại ngay không?")
+        if not death_card_visible:
+            death_card.place(relx=0.5, rely=0.5, anchor="center")
+            death_card_visible = True
+
+    def on_choose_replay():
+        net.request_respawn()
+        _hide_death_card()
+        canvas.focus_set()
+
+    def on_choose_spectate():
+        net.request_spectate()
+        _hide_death_card()
+        canvas.focus_set()
+
+    tk.Button(
+        death_btns, text="Chơi lại (Space)", command=on_choose_replay,
+        bg="#16A34A", fg=FG_TEXT, activebackground="#15803D", activeforeground=FG_TEXT,
+        font=("Segoe UI", 10, "bold"), relief="flat", padx=16, pady=7, cursor="hand2",
+    ).pack(side="left", padx=(0, 10))
+    tk.Button(
+        death_btns, text="Xem trận", command=on_choose_spectate,
+        bg="#334155", fg=FG_TEXT, activebackground="#475569", activeforeground=FG_TEXT,
+        font=("Segoe UI", 10, "bold"), relief="flat", padx=16, pady=7, cursor="hand2",
+    ).pack(side="left")
 
     # Subtle modern dot-grid + portal dashed border drawn once on static tag
     for gx in range(CELL_PX * 2, ARENA_W, CELL_PX * 2):
@@ -420,7 +478,7 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
 
     def render_loop():
         nonlocal connection_closed, last_score_sig, last_top_sig, frame_idx
-        nonlocal prev_food_set, prev_item_map, prev_alive_bodies
+        nonlocal prev_food_set, prev_item_map, prev_alive_bodies, rejoin_btn_visible
         frame_idx += 1
 
         while True:
@@ -610,14 +668,25 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
                 canvas.create_rectangle(10, fy, 10 + w_est, fy + 20, fill="#0F172A", outline="#334155", width=1, tags="dyn")
                 canvas.create_text(18, fy + 10, text=f_msg, anchor="w", fill="#F8FAFC", font=("Segoe UI", 8, "bold"), tags="dyn")
 
-            # 6. HUD Status & Active Power-Up Indicator + Death Banner
+            # 6. HUD Status, Role Sync, Active Power-Up Indicator & Death Confirmation Card
             if not connection_closed:
+                r_txt, r_col = _team_label(net.team, net.spectate)
+                role_badge.configure(text=f" {r_txt} ", fg=r_col)
+                if net.spectate and not rejoin_btn_visible:
+                    btn_rejoin.pack(side="left", padx=(0, 10), before=status_lbl)
+                    rejoin_btn_visible = True
+                elif not net.spectate and rejoin_btn_visible:
+                    btn_rejoin.pack_forget()
+                    rejoin_btn_visible = False
+
                 if net.spectate:
+                    _hide_death_card()
                     status_lbl.configure(text=f"Đang xem ({len(curr_snakes)} rắn trên sân)", fg=FG_MUTED)
-                    buff_lbl.configure(text="Chế độ Người xem · Theo dõi trực tiếp 20 Hz", fg=FG_MUTED)
+                    buff_lbl.configure(text="Đang xem trận · Bấm 'Vào chơi lại' hoặc phím R để vào sân!", fg=ACCENT)
                 elif net.player_id in curr_snakes:
                     me = curr_snakes[net.player_id]
                     if me.get("alive"):
+                        _hide_death_card()
                         active_buffs = []
                         if me.get("boost"):
                             active_buffs.append("⚡ TĂNG TỐC 2x")
@@ -631,17 +700,9 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
                             buff_lbl.configure(text="Hiệu ứng: Không có · Ăn ⚡ / [S] / ★ trên sân!", fg=FG_MUTED)
                         status_lbl.configure(text=f"Điểm: {me.get('score', 0)} · Dài: {len(me.get('body', []))}", fg="#4ADE80")
                     else:
-                        rsec = me.get("respawn_sec", 1)
-                        status_lbl.configure(text=f"Hồi sinh sau ~{rsec}s (Space / R)", fg="#FBBF24")
-                        buff_lbl.configure(text="Đã va chạm! Bấm Space hoặc R để hồi sinh nhanh", fg="#FBBF24")
-                        # Crisp death overlay card on canvas
-                        bx0, by0, bx1, by1 = ARENA_W / 2 - 190, ARENA_H / 2 - 36, ARENA_W / 2 + 190, ARENA_H / 2 + 36
-                        canvas.create_rectangle(bx0, by0, bx1, by1, fill="#0F172A", outline="#F59E0B", width=2, tags="dyn")
-                        canvas.create_text(ARENA_W / 2, ARENA_H / 2 - 11, text="BẠN ĐÃ VA CHẠM!",
-                                           fill="#FBBF24", font=("Segoe UI", 12, "bold"), tags="dyn")
-                        canvas.create_text(ARENA_W / 2, ARENA_H / 2 + 14,
-                                           text=f"Tự hồi sinh sau ~{rsec}s · Bấm Space hoặc R để vào nhanh",
-                                           fill="#E2E8F0", font=("Segoe UI", 9), tags="dyn")
+                        status_lbl.configure(text="Đã bị hạ — Chọn Chơi lại hoặc Xem trận", fg="#FBBF24")
+                        buff_lbl.configure(text="Bấm 'Chơi lại' (Space/R) hoặc chọn 'Xem trận'", fg="#FBBF24")
+                        _show_death_card(me.get("score", 0))
 
             # 7. Live Scoreboard Table
             sb_rows = []

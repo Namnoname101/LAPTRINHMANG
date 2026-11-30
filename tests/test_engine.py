@@ -77,7 +77,7 @@ class TestSnakeEngine(unittest.TestCase):
         self.assertGreaterEqual(len(eng.foods), 5)
 
     def test_wall_collision_death_and_auto_respawn(self):
-        eng = snake_engine.SnakeEngine(rng=random.Random(5), wrap_walls=False)
+        eng = snake_engine.SnakeEngine(rng=random.Random(5), wrap_walls=False, auto_respawn=True)
         pid = eng.add_player("Wall")
         s = eng.snakes[pid]
         s.body = [(59, 10), (58, 10), (57, 10)]

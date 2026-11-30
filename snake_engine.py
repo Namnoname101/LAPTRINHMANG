@@ -95,11 +95,19 @@ class SnakePlayer:
 class SnakeEngine:
     """Pure 60x40 multiplayer snake state machine with zero network I/O."""
 
-    def __init__(self, rng: random.Random | None = None, move_stride: int = 2, wrap_walls: bool = True, self_collision: bool | None = None):
+    def __init__(
+        self,
+        rng: random.Random | None = None,
+        move_stride: int = 2,
+        wrap_walls: bool = True,
+        self_collision: bool | None = None,
+        auto_respawn: bool = False,
+    ):
         self.rng = rng or random.Random()
         self.move_stride = max(1, int(move_stride))
         self.wrap_walls = bool(wrap_walls)
         self.self_collision = (not self.wrap_walls) if self_collision is None else bool(self_collision)
+        self.auto_respawn = bool(auto_respawn)
         self.tick: int = 0
         self.snakes: dict[int, SnakePlayer] = {}
         self.foods: list[tuple[int, int]] = []
@@ -268,7 +276,7 @@ class SnakeEngine:
         s = self.snakes.get(player_id)
         if s is None or s.alive:
             return False
-        if s.respawn_ticks > RESPAWN_TICKS - RESPAWN_MIN_LOCK:
+        if self.auto_respawn and s.respawn_ticks > RESPAWN_TICKS - RESPAWN_MIN_LOCK:
             return False
         self._spawn_snake(s)
         self._pending_events.append({"op": protocol.EV_SPAWN, "player_id": player_id, "snake": s.to_dict()})
@@ -298,14 +306,15 @@ class SnakeEngine:
         feed_events: list[str] = []
 
         newly_active: set[int] = set()
-        for pid, s in self.snakes.items():
-            if not s.alive:
-                if s.respawn_ticks > 0:
-                    s.respawn_ticks -= 1
-                if s.respawn_ticks == 0:
-                    self._spawn_snake(s)
-                    newly_active.add(pid)
-                    events.append({"op": protocol.EV_SPAWN, "player_id": pid, "snake": s.to_dict()})
+        if self.auto_respawn:
+            for pid, s in self.snakes.items():
+                if not s.alive:
+                    if s.respawn_ticks > 0:
+                        s.respawn_ticks -= 1
+                    if s.respawn_ticks == 0:
+                        self._spawn_snake(s)
+                        newly_active.add(pid)
+                        events.append({"op": protocol.EV_SPAWN, "player_id": pid, "snake": s.to_dict()})
 
         food_set = set(self.foods)
         item_map: dict[tuple[int, int], int] = {(ix, iy): itype for ix, iy, itype in self.items}

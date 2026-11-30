@@ -360,6 +360,7 @@ class SnakeClientNet:
                 if len(parts) >= 4:
                     self.udp_port = int(parts[2])
                     self.player_id = int(parts[3])
+                    self.spectate = (self.player_id == 255)
                     self.token = int(parts[1], 16)
                     self._join_event.set()
                     self._send_udp_hello()
@@ -492,6 +493,9 @@ class SnakeClientNet:
 
     def request_respawn(self) -> None:
         self.tcp.send("RESPAWN")
+
+    def request_spectate(self) -> None:
+        self.tcp.send("SPECTATE")
 
     def render_snapshot(self) -> tuple[dict | None, dict | None, float, dict]:
         return self.tracker.render_snapshot()
