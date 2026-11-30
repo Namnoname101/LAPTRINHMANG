@@ -19,6 +19,7 @@
 # ==============================================================================
 """Cross-platform Tkinter arcade GUI client for LTM14 UDP Snake."""
 import argparse
+from collections import deque
 import math
 import queue
 import random
@@ -35,7 +36,7 @@ import protocol
 from gui_chat_client import hien_thi_tieng_viet
 from snake_engine import PLAYER_COLORS
 from snake_net import SnakeClientNet, interpolate_snakes_smooth, selftest_snake
-from udp_chat_client import discover_server_endpoints
+from udp_chat_client import discover_server_endpoints, to_command
 
 CELL_PX = 14
 ARENA_W = protocol.GRID_W * CELL_PX
@@ -73,6 +74,23 @@ def _team_label(team: int, spectate: bool = False) -> tuple[str, str]:
     if team == protocol.TEAM_BLUE:
         return "Đội Xanh", BLUE_ACCENT
     return "Tự do", "#4ADE80"
+
+
+def format_own_chat(cmd: str) -> str | None:
+    """Format an outgoing chat protocol command for real-chat local echo ('Bạn: ...')."""
+    if not cmd:
+        return None
+    if cmd.startswith("TMSG|"):
+        body = cmd[5:]
+        return f"[Đội] Bạn: {body}"
+    if cmd.startswith("MSG|"):
+        parts = cmd.split("|", 2)
+        if len(parts) == 3:
+            target, body = parts[1], parts[2]
+            if target.lower() == "all":
+                return f"Bạn: {body}"
+            return f"Bạn → {target} (riêng): {body}"
+    return None
 
 
 def _connect_dialog(tk, ttk, messagebox, args):
@@ -396,27 +414,41 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
     chat_view = tk.Text(chat_box, state="disabled", bg="#080D1A", fg=FG_TEXT, wrap="word",
                         font=("Segoe UI", 9), relief="flat", padx=8, pady=6)
     chat_view.pack(fill="both", expand=True)
+    chat_view.tag_configure("self", foreground="#4ADE80")
+    chat_view.tag_configure("other", foreground="#F8FAFC")
+    chat_view.tag_configure("team", foreground="#38BDF8")
+    chat_view.tag_configure("priv", foreground="#FBBF24")
+    chat_view.tag_configure("sys", foreground="#94A3B8")
+    chat_view.tag_configure("err", foreground="#F87171")
 
     chat_row = tk.Frame(chat_box, bg=BG_PANEL)
     chat_row.pack(fill="x", pady=(6, 0))
     chat_entry = tk.Entry(chat_row, bg=BG_CARD, fg=FG_TEXT, insertbackground=FG_TEXT, relief="flat", font=("Segoe UI", 9))
     chat_entry.pack(side="left", fill="x", expand=True, ipady=5)
 
-    def append_chat(msg: str):
+    pending_own_chats: deque[tuple[str, str]] = deque()
+
+    def append_chat(msg: str, tag: str = "other"):
         if not msg:
             return
         chat_view.configure(state="normal")
-        chat_view.insert("end", msg + "\n")
+        chat_view.insert("end", msg + "\n", tag)
         chat_view.see("end")
         chat_view.configure(state="disabled")
 
     def on_send_chat(event=None):
         raw = chat_entry.get()
         try:
-            net.send_chat(raw)
+            cmd = to_command(raw)
         except ValueError as err:
-            append_chat(f"[Lỗi cú pháp] {err}")
+            append_chat(f"[Lỗi cú pháp] {err}", tag="err")
             return
+        if cmd:
+            own_preview = format_own_chat(cmd)
+            if own_preview is not None:
+                own_tag = "team" if cmd.startswith("TMSG|") else ("priv" if not cmd.startswith("MSG|all|") else "self")
+                pending_own_chats.append((own_preview, own_tag))
+            net.tcp.send(cmd)
         chat_entry.delete(0, "end")
         canvas.focus_set()
 
@@ -489,11 +521,30 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
             if item is None:
                 if not connection_closed:
                     connection_closed = True
-                    append_chat("[Kết nối tới máy chủ đã đóng]")
+                    append_chat("[Kết nối tới máy chủ đã đóng]", tag="err")
                     chat_entry.configure(state="disabled")
                     status_lbl.configure(text="Mất kết nối máy chủ", fg="#F87171")
                 break
-            append_chat(hien_thi_tieng_viet(item))
+            if item.startswith("OK|") and "Đã gửi" in item:
+                if pending_own_chats:
+                    own_msg, own_tag = pending_own_chats.popleft()
+                    append_chat(own_msg, tag=own_tag)
+                continue
+            if item.startswith("ERR|"):
+                if pending_own_chats and not item.endswith("Bạn đang còn sống"):
+                    pending_own_chats.popleft()
+                append_chat(hien_thi_tieng_viet(item), tag="err")
+                continue
+            if item.startswith("SYS|"):
+                append_chat(hien_thi_tieng_viet(item), tag="sys")
+                continue
+            if item.startswith("FROM|"):
+                parts = item.split("|", 3)
+                ch = parts[2] if len(parts) >= 3 else "all"
+                t = "team" if ch == "team" else ("priv" if ch == "private" else "other")
+                append_chat(hien_thi_tieng_viet(item), tag=t)
+                continue
+            append_chat(hien_thi_tieng_viet(item), tag="sys")
 
         _, curr_s, _, metrics = net.render_snapshot()
         loss_pct = metrics["loss_pct"]

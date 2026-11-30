@@ -157,6 +157,13 @@ class TestNetworkResilience(unittest.TestCase):
         gui_src = pathlib.Path("snake_client_gui.py").read_text(encoding="utf-8")
         self.assertNotIn("lambda: _discover_err(str(exc))", gui_src)
 
+    def test_format_own_chat_display(self):
+        import snake_client_gui
+        self.assertEqual(snake_client_gui.format_own_chat("MSG|all|xin chao"), "Bạn: xin chao")
+        self.assertEqual(snake_client_gui.format_own_chat("MSG|Khoi|chao rieng"), "Bạn → Khoi (riêng): chao rieng")
+        self.assertEqual(snake_client_gui.format_own_chat("TMSG|di giua"), "[Đội] Bạn: di giua")
+        self.assertIsNone(snake_client_gui.format_own_chat("WHO"))
+
     def test_team_chat_command_items_and_smooth_motion_tracking(self):
         from udp_chat_client import to_command
         from gui_chat_client import hien_thi_tieng_viet
