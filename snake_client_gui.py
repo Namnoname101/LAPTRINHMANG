@@ -479,12 +479,18 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
     canvas.bind("<Button-1>", lambda e: canvas.focus_set())
     canvas.focus_set()
 
-    # Client-side visual state (particles & previous frame diff)
-    particles: list[list] = []  # [px, py, vx, vy, color, ttl, max_ttl, radius]
+    # Client-side visual effects state (particles, shockwaves, floating text, screen shake)
+    particles: list[list] = []      # [px, py, vx, vy, color, ttl, max_ttl, radius]
+    shockwaves: list[list] = []     # [cx, cy, r, max_r, color, ttl, max_ttl]
+    floating_texts: list[list] = [] # [px, py, text, color, ttl, max_ttl]
     prng = random.Random()
     prev_food_set: set[tuple[int, int]] = set()
     prev_item_map: dict[tuple[int, int], int] = {}
     prev_alive_bodies: dict[int, tuple[list[tuple[int, int]], str]] = {}
+    prev_scores: dict[int, int] = {}
+    shake_frames = 0
+    shake_amp = 0.0
+    death_flash_frames = 0
 
     connection_closed = False
     last_score_sig = None
@@ -495,12 +501,26 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
         cx = gx * CELL_PX + CELL_PX / 2
         cy = gy * CELL_PX + CELL_PX / 2
         for _ in range(count):
-            if len(particles) >= 85:
+            if len(particles) >= 95:
                 particles.pop(0)
             ang = prng.uniform(0.0, math.tau)
             spd = prng.uniform(speed * 0.4, speed)
-            ttl = prng.uniform(8.0, 15.0)
+            ttl = prng.uniform(8.0, 16.0)
             particles.append([cx, cy, math.cos(ang) * spd, math.sin(ang) * spd, color, ttl, ttl, radius])
+
+    def spawn_shockwave(gx: float, gy: float, color: str, max_r: float = 42.0, ttl: float = 12.0):
+        cx = gx * CELL_PX + CELL_PX / 2
+        cy = gy * CELL_PX + CELL_PX / 2
+        if len(shockwaves) >= 16:
+            shockwaves.pop(0)
+        shockwaves.append([cx, cy, 6.0, max_r, color, ttl, ttl])
+
+    def spawn_float_text(gx: float, gy: float, text: str, color: str, ttl: float = 24.0):
+        cx = gx * CELL_PX + CELL_PX / 2
+        cy = max(16.0, gy * CELL_PX)
+        if len(floating_texts) >= 24:
+            floating_texts.pop(0)
+        floating_texts.append([cx, cy, text, color, ttl, ttl])
 
     def _set_readonly_text(widget, content: str):
         widget.configure(state="normal")
@@ -510,7 +530,8 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
 
     def render_loop():
         nonlocal connection_closed, last_score_sig, last_top_sig, frame_idx
-        nonlocal prev_food_set, prev_item_map, prev_alive_bodies, rejoin_btn_visible
+        nonlocal prev_food_set, prev_item_map, prev_alive_bodies, prev_scores
+        nonlocal rejoin_btn_visible, shake_frames, shake_amp, death_flash_frames
         frame_idx += 1
 
         while True:
@@ -575,24 +596,53 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
             prev_food_set = curr_foods
 
             curr_items = {(ix, iy): itype for ix, iy, itype in curr_s.get("items", [])}
+            item_labels = {
+                protocol.ITEM_SPEED: "⚡ TĂNG TỐC!",
+                protocol.ITEM_SHIELD: "🛡️ KHIÊN GIÁP!",
+                protocol.ITEM_GOLD: "★ X2 ĐIỂM!",
+            }
             if prev_item_map:
                 for (ix, iy), itype in prev_item_map.items():
                     if (ix, iy) not in curr_items:
                         icolor = ITEM_STYLES.get(itype, ("#FACC15", "#000", "?"))[0]
-                        spawn_burst(ix, iy, icolor, count=12, speed=3.0, radius=3.2)
+                        spawn_burst(ix, iy, icolor, count=14, speed=3.2, radius=3.3)
+                        spawn_shockwave(ix, iy, icolor, max_r=34.0, ttl=11.0)
+                        spawn_float_text(ix, iy, item_labels.get(itype, "★"), icolor, ttl=26.0)
             prev_item_map = curr_items
 
             new_alive: dict[int, tuple[list[tuple[int, int]], str]] = {}
+            new_scores: dict[int, int] = {}
             for pid, s_info in curr_snakes.items():
                 meta = players_meta.get(str(pid), {})
                 color = meta.get("color") or PLAYER_COLORS[pid % len(PLAYER_COLORS)]
+                sc = int(s_info.get("score", 0))
+                new_scores[pid] = sc
                 if s_info.get("alive") and s_info.get("body"):
                     new_alive[pid] = (s_info["body"], color)
+                    if pid in prev_scores and sc > prev_scores[pid]:
+                        diff = sc - prev_scores[pid]
+                        hx_c, hy_c = s_info["body"][0]
+                        txt_col = "#FACC15" if diff >= 25 else ("#E879F9" if s_info.get("double_score") else "#4ADE80")
+                        spawn_float_text(hx_c, hy_c, f"+{diff}{'!' if diff >= 25 else ''}", txt_col, ttl=22.0)
+                        if diff >= 25 and pid == net.player_id:
+                            shake_frames = max(shake_frames, 5)
+                            shake_amp = max(shake_amp, 3.0)
             for pid, (old_body, old_color) in prev_alive_bodies.items():
                 if pid not in new_alive and old_body:
-                    for seg_x, seg_y in old_body[:6]:
-                        spawn_burst(seg_x, seg_y, old_color, count=4, speed=3.2, radius=3.0)
+                    hx_d, hy_d = old_body[0]
+                    spawn_shockwave(hx_d, hy_d, "#F87171" if pid == net.player_id else old_color, max_r=48.0, ttl=14.0)
+                    spawn_float_text(hx_d, hy_d, "BỊ HẠ!" if pid == net.player_id else "BOOM!", "#F87171" if pid == net.player_id else "#FBBF24", ttl=26.0)
+                    for seg_x, seg_y in old_body[:8]:
+                        spawn_burst(seg_x, seg_y, old_color, count=5, speed=3.6, radius=3.2)
+                    if pid == net.player_id:
+                        shake_frames = 10
+                        shake_amp = 6.5
+                        death_flash_frames = 12
+                    else:
+                        shake_frames = max(shake_frames, 4)
+                        shake_amp = max(shake_amp, 2.5)
             prev_alive_bodies = new_alive
+            prev_scores = new_scores
 
             # Find current #1 leader for crown marker
             leader_pid = None
@@ -697,7 +747,19 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
                     tags="dyn",
                 )
 
-            # 4. Update & Draw Particles
+            # 4. Update & Draw Shockwaves, Particles, and Floating Combat Text
+            alive_waves = []
+            for w in shockwaves:
+                w[5] -= 1.0
+                if w[5] > 0:
+                    alive_waves.append(w)
+                    progress = 1.0 - (w[5] / w[6])
+                    cur_r = w[2] + (w[3] - w[2]) * progress
+                    lw = max(1, int(3 * (1.0 - progress) + 0.5))
+                    canvas.create_oval(w[0] - cur_r, w[1] - cur_r, w[0] + cur_r, w[1] + cur_r,
+                                       fill="", outline=w[4], width=lw, tags="dyn")
+            shockwaves[:] = alive_waves
+
             alive_particles = []
             for p in particles:
                 p[0] += p[2]
@@ -710,6 +772,32 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
                     r = p[7] * (p[5] / p[6])
                     canvas.create_oval(p[0] - r, p[1] - r, p[0] + r, p[1] + r, fill=p[4], outline="", tags="dyn")
             particles[:] = alive_particles
+
+            alive_floats = []
+            for ft in floating_texts:
+                ft[1] -= 1.35
+                ft[4] -= 1.0
+                if ft[4] > 0:
+                    alive_floats.append(ft)
+                    canvas.create_text(ft[0], ft[1], text=ft[2], fill=ft[3],
+                                       font=("Segoe UI", 9, "bold"), tags="dyn")
+            floating_texts[:] = alive_floats
+
+            # Apply Screen Shake & Red Death Border Flash
+            if shake_frames > 0:
+                decay = shake_frames / 10.0
+                sx = prng.uniform(-shake_amp, shake_amp) * decay
+                sy = prng.uniform(-shake_amp, shake_amp) * decay
+                canvas.move("dyn", sx, sy)
+                shake_frames -= 1
+                if shake_frames == 0:
+                    shake_amp = 0.0
+
+            if death_flash_frames > 0:
+                arena_wrap.configure(bg="#EF4444" if (death_flash_frames % 2 == 0) else "#7F1D1D")
+                death_flash_frames -= 1
+                if death_flash_frames == 0:
+                    arena_wrap.configure(bg="#1E3A5F")
 
             # 5. Floating Kill Feed (top-left of canvas)
             feed_list = metrics.get("feed") or []
