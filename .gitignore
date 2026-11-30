@@ -1,0 +1,24 @@
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Runtime SQLite databases & temporary files
+*.db
+*.db-journal
+*.sqlite
+*.part
+*.tmp
+
+# Local zip distribution bundles
+dist_zips/
+*.zip
+
+# IDE & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
