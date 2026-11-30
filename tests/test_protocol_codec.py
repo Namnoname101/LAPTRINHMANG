@@ -132,6 +132,73 @@ class TestProtocolCodec(unittest.TestCase):
         with self.assertRaises(ValueError):
             protocol.pack_input(1, 1, 9)
 
+    def test_state_and_delta_with_items_team_boost_and_double(self):
+        s0 = _make_straight_snake(0, 10, 10, -1, 0, 4, protocol.DIR_RIGHT, score=30, shield=True)
+        s0["team"] = protocol.TEAM_RED
+        s0["boost"] = True
+        s0["double_score"] = True
+        items = [(15, 12, protocol.ITEM_SPEED), (25, 18, protocol.ITEM_SHIELD), (35, 22, protocol.ITEM_GOLD)]
+
+        pkt = protocol.pack_state(50, 2500, [(5, 5)], [s0], items=items)
+        self.assertLessEqual(len(pkt), protocol.MAX_DGRAM)
+        dec = protocol.unpack_server_dgram(pkt)
+        self.assertEqual(dec["items"], items)
+        ds0 = dec["snakes"][0]
+        self.assertEqual(ds0["team"], protocol.TEAM_RED)
+        self.assertTrue(ds0["boost"])
+        self.assertTrue(ds0["double_score"])
+        self.assertTrue(ds0["shield"])
+
+        # Apply DELTA with EV_ITEMS and EV_MOVE updating boost/double_score flags
+        state = {"tick": 50, "foods": [(5, 5)], "items": items, "snakes": {0: ds0}}
+        new_items = [(25, 18, protocol.ITEM_SHIELD)]
+        step51 = {
+            "tick": 51,
+            "foods": None,
+            "events": [
+                {"op": protocol.EV_MOVE, "player_id": 0, "direction": protocol.DIR_RIGHT, "grew": False, "shield": False, "boost": True, "double_score": False},
+                {"op": protocol.EV_ITEMS, "player_id": 0, "items": new_items},
+            ],
+        }
+        dpkt = protocol.pack_delta(51, [step51])
+        ddec = protocol.unpack_server_dgram(dpkt)
+        nxt = protocol.apply_delta_step(state, ddec["steps"][0])
+        self.assertEqual(nxt["items"], new_items)
+        self.assertTrue(nxt["snakes"][0]["boost"])
+        self.assertFalse(nxt["snakes"][0]["double_score"])
+        self.assertFalse(nxt["snakes"][0]["shield"])
+
+    def test_wrap_around_snake_state_and_delta_roundtrip(self):
+        # Snake straddling right/left border (x=0 -> x=59 -> x=58) and top/bottom border (y=0 -> y=39 -> y=38)
+        s0 = {
+            "player_id": 0, "alive": True, "heading": protocol.DIR_RIGHT,
+            "shield": False, "boost": False, "double_score": False, "team": 0,
+            "respawn_sec": 0, "score": 10,
+            "body": [(0, 10), (59, 10), (58, 10)],
+        }
+        s1 = {
+            "player_id": 1, "alive": True, "heading": protocol.DIR_DOWN,
+            "shield": False, "boost": False, "double_score": False, "team": 0,
+            "respawn_sec": 0, "score": 0,
+            "body": [(5, 0), (5, 39), (5, 38)],
+        }
+        pkt = protocol.pack_state(80, 4000, [(10, 10)], [s0, s1])
+        dec = protocol.unpack_server_dgram(pkt)
+        self.assertEqual(dec["snakes"][0]["body"], [(0, 10), (59, 10), (58, 10)])
+        self.assertEqual(dec["snakes"][1]["body"], [(5, 0), (5, 39), (5, 38)])
+
+        # DELTA move across right boundary (59, 10) + RIGHT -> (0, 10)
+        s2 = {
+            "player_id": 2, "alive": True, "heading": protocol.DIR_RIGHT,
+            "shield": False, "boost": False, "double_score": False, "team": 0,
+            "respawn_sec": 0, "score": 0,
+            "body": [(59, 10), (58, 10), (57, 10)],
+        }
+        st = {"tick": 80, "foods": [], "items": [], "snakes": {2: s2}}
+        step = {"tick": 81, "foods": None, "events": [{"op": protocol.EV_MOVE, "player_id": 2, "direction": protocol.DIR_RIGHT, "grew": False, "shield": False, "boost": False, "double_score": False}]}
+        nxt = protocol.apply_delta_step(st, step)
+        self.assertEqual(nxt["snakes"][2]["body"], [(0, 10), (59, 10), (58, 10)])
+
 
 if __name__ == "__main__":
     unittest.main()

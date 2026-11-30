@@ -45,6 +45,11 @@ def to_command(line: str) -> str:
         return 'QUIT'
     if line == '/who':
         return 'WHO'
+    if line.startswith('!'):
+        body = line[1:].strip()
+        if not body:
+            raise ValueError('Cú pháp chat đội: !nội dung')
+        return f'TMSG|{body}'
     if line.startswith('@'):
         target, sep, body = line[1:].partition(' ')
         if not sep or not target or not body.strip():

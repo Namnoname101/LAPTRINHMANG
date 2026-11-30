@@ -75,6 +75,51 @@ def interpolate_snakes(
     return out
 
 
+def interpolate_snakes_smooth(
+    curr_state: dict | None,
+    snake_motion: dict[int, tuple[list[tuple[int, int]], list[tuple[int, int]], float, float]],
+    now: float,
+) -> dict[int, list[tuple[float, float]]]:
+    """Per-snake smooth interpolation supporting both normal (100 ms) and boosted (50 ms) strides."""
+    if curr_state is None:
+        return {}
+    curr_snakes = curr_state.get("snakes") or {}
+    out: dict[int, list[tuple[float, float]]] = {}
+    for pid, cs in curr_snakes.items():
+        if not cs.get("alive") or not cs.get("body"):
+            continue
+        cbody = cs["body"]
+        mot = snake_motion.get(pid)
+        if mot is not None:
+            pbody, mbody, moved_ts, interval = mot
+            if mbody == cbody and pbody:
+                alpha = max(0.0, min(1.0, (now - moved_ts) / max(0.02, interval)))
+                if len(cbody) == len(pbody):
+                    pts = []
+                    for i in range(len(cbody)):
+                        px, py = pbody[i]
+                        cx, cy = cbody[i]
+                        if abs(cx - px) + abs(cy - py) <= 1:
+                            pts.append((px + (cx - px) * alpha, py + (cy - py) * alpha))
+                        else:
+                            # Segment wrapped across arena edge -> snap cleanly without stretching
+                            pts.append((float(cx), float(cy)))
+                    out[pid] = pts
+                    continue
+                if len(cbody) == len(pbody) + 1:
+                    px, py = pbody[0]
+                    cx, cy = cbody[0]
+                    head_pt = (
+                        (px + (cx - px) * alpha, py + (cy - py) * alpha)
+                        if abs(cx - px) + abs(cy - py) <= 1
+                        else (float(cx), float(cy))
+                    )
+                    out[pid] = [head_pt] + [(float(x), float(y)) for x, y in pbody]
+                    continue
+        out[pid] = [(float(x), float(y)) for x, y in cbody]
+    return out
+
+
 class StateTracker:
     """Thread-safe packet validator, delta replayer, and HUD telemetry tracker."""
 
@@ -92,6 +137,29 @@ class StateTracker:
         self.roster: dict = {"players": {}, "spectators": []}
         self.top_board: list[dict] = []
         self.live_scoreboard: list[dict] = []
+        self.team_scores: dict[str, int] = {"red": 0, "blue": 0}
+        self.feed_events: deque[tuple[float, str]] = deque(maxlen=12)
+        self.snake_motion: dict[int, tuple[list[tuple[int, int]], list[tuple[int, int]], float, float]] = {}
+
+    def _update_motion(self, old_state: dict | None, new_state: dict, now: float) -> None:
+        old_snakes = (old_state.get("snakes") or {}) if old_state else {}
+        new_snakes = new_state.get("snakes") or {}
+        active_pids = set(new_snakes.keys())
+        for stale_pid in list(self.snake_motion):
+            if stale_pid not in active_pids:
+                self.snake_motion.pop(stale_pid, None)
+        for pid, ns in new_snakes.items():
+            if not ns.get("alive") or not ns.get("body"):
+                self.snake_motion.pop(pid, None)
+                continue
+            nbody = list(ns["body"])
+            os = old_snakes.get(pid)
+            obody = list(os["body"]) if (os and os.get("alive") and os.get("body")) else []
+            if obody and obody != nbody:
+                interval = 0.05 if ns.get("boost") else 0.10
+                self.snake_motion[pid] = (obody, nbody, now, interval)
+            elif pid not in self.snake_motion:
+                self.snake_motion[pid] = (nbody, nbody, now, 0.10)
 
     def _record_wire_tick(self, tick: int) -> None:
         if self.last_wire_tick <= 0:
@@ -128,8 +196,10 @@ class StateTracker:
                     "tick": t,
                     "server_ms": pkt["server_ms"],
                     "foods": pkt["foods"],
+                    "items": pkt.get("items", []),
                     "snakes": {s["player_id"]: s for s in pkt["snakes"]},
                 }
+                self._update_motion(self.curr_state, normalized, now)
                 self.prev_state = self.curr_state
                 self.curr_state = normalized
                 self.curr_recv_ts = now
@@ -162,6 +232,7 @@ class StateTracker:
                     expected += 1
                     self.rx_times.append(now)
 
+                self._update_motion(prev, cur, now)
                 self.prev_state = prev
                 self.curr_state = cur
                 self.curr_recv_ts = now
@@ -173,14 +244,25 @@ class StateTracker:
     def set_roster(self, roster: dict) -> None:
         with self.lock:
             self.roster = roster
+            if isinstance(roster.get("teams"), dict):
+                self.team_scores = dict(roster["teams"])
 
     def set_top(self, top_rows: list[dict]) -> None:
         with self.lock:
             self.top_board = top_rows
 
-    def set_scoreboard(self, rows: list[dict]) -> None:
+    def set_scoreboard(self, payload) -> None:
         with self.lock:
-            self.live_scoreboard = rows
+            if isinstance(payload, dict):
+                self.live_scoreboard = list(payload.get("players", []))
+                if isinstance(payload.get("teams"), dict):
+                    self.team_scores = dict(payload["teams"])
+            elif isinstance(payload, list):
+                self.live_scoreboard = payload
+
+    def add_feed_event(self, text: str) -> None:
+        with self.lock:
+            self.feed_events.append((time.monotonic(), text))
 
     def render_snapshot(self) -> tuple[dict | None, dict | None, float, dict]:
         now = time.monotonic()
@@ -191,6 +273,7 @@ class StateTracker:
             total_wire = len(self.wire_window)
             lost_wire = sum(1 for x in self.wire_window if x == 0)
             loss_pct = (100.0 * lost_wire / total_wire) if total_wire else 0.0
+            active_feed = [msg for ts, msg in self.feed_events if now - ts <= 4.0][-3:]
             metrics = {
                 "ping_ms": round(self.ping_ms, 1),
                 "loss_pct": round(loss_pct, 1),
@@ -200,6 +283,9 @@ class StateTracker:
                 "roster": dict(self.roster),
                 "top": list(self.top_board),
                 "scoreboard": list(self.live_scoreboard),
+                "team_scores": dict(self.team_scores),
+                "feed": active_feed,
+                "snake_motion": dict(self.snake_motion),
             }
             return self.prev_state, self.curr_state, self.curr_recv_ts, metrics
 
@@ -232,6 +318,7 @@ class SnakeClientNet:
         self.player_id: int | None = None
         self.name: str = ""
         self.spectate: bool = False
+        self.team: int = protocol.TEAM_NONE
 
         self._join_event = threading.Event()
         self._join_error: str | None = None
@@ -295,6 +382,9 @@ class SnakeClientNet:
                 except json.JSONDecodeError:
                     pass
                 continue
+            if line.startswith("EVENT|"):
+                self.tracker.add_feed_event(line.split("|", 1)[1])
+                continue
             if line.startswith("ERR|") and not self._join_event.is_set():
                 self._join_error = line.split("|")[-1]
                 self._join_event.set()
@@ -353,12 +443,25 @@ class SnakeClientNet:
                     pass
                 last_resync = now
 
-    def join(self, name: str, spectate: bool = False, timeout: float = 5.0) -> tuple[int, int]:
+    def join(self, name: str, spectate: bool = False, team: str | int = protocol.TEAM_NONE, timeout: float = 5.0) -> tuple[int, int]:
         self.name = name
         self.spectate = spectate
+        team_map = {"RED": protocol.TEAM_RED, "BLUE": protocol.TEAM_BLUE, "FFA": protocol.TEAM_NONE}
+        if isinstance(team, str):
+            team_code = team_map.get(team.upper(), protocol.TEAM_NONE)
+        else:
+            team_code = int(team) if team in (protocol.TEAM_NONE, protocol.TEAM_RED, protocol.TEAM_BLUE) else protocol.TEAM_NONE
+        self.team = protocol.TEAM_NONE if spectate else team_code
         self._join_error = None
         self._join_event.clear()
-        cmd = f"JOIN|{name}|SPECTATE" if spectate else f"JOIN|{name}"
+        if spectate:
+            cmd = f"JOIN|{name}|SPECTATE"
+        elif self.team == protocol.TEAM_RED:
+            cmd = f"JOIN|{name}|RED"
+        elif self.team == protocol.TEAM_BLUE:
+            cmd = f"JOIN|{name}|BLUE"
+        else:
+            cmd = f"JOIN|{name}"
         self.tcp.send(cmd)
         if not self._join_event.wait(timeout=timeout):
             raise TimeoutError("Hết giờ chờ phản hồi vào trận từ server")

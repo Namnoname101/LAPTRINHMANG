@@ -59,6 +59,7 @@ class GameSession:
     name: str
     token: int
     player_id: int  # 0..15 for players, 255 for spectators
+    team: int = protocol.TEAM_NONE
     udp_addr: tuple[str, int] | None = None
     last_input_seq: int = 0
     needs_full_state: bool = True
@@ -78,6 +79,7 @@ class SnakeServer:
         db_path: str = "leaderboard.db",
         tick_rate: float = 20.0,
         idle_timeout: float = 300.0,
+        wrap_walls: bool = True,
         rng: random.Random | None = None,
     ):
         self.host = host
@@ -86,6 +88,7 @@ class SnakeServer:
         self.tick_rate = tick_rate
         self.tick_interval = 1.0 / tick_rate
         self.idle_timeout = idle_timeout
+        self.wrap_walls = wrap_walls
         self.rng = rng or random.Random()
 
         udp_chat_server.sessions.clear()
@@ -118,7 +121,7 @@ class SnakeServer:
         self.sel.register(self.tcp_sock, selectors.EVENT_READ, data=("accept", None))
         self.sel.register(self.udp_sock, selectors.EVENT_READ, data=("udp", None))
 
-        self.engine = SnakeEngine(rng=self.rng)
+        self.engine = SnakeEngine(rng=self.rng, wrap_walls=self.wrap_walls)
         self.leaderboard = LeaderboardStore(db_path)
 
         self.clients: dict[tuple[str, int], TcpClient] = {}
@@ -165,9 +168,13 @@ class SnakeServer:
     def _roster_payload(self) -> str:
         players = {}
         for pid, s in sorted(self.engine.snakes.items()):
-            players[str(pid)] = {"name": s.name, "color": s.color}
+            players[str(pid)] = {"name": s.name, "color": s.color, "team": s.team}
         spectators = [gs.name for gs in self.addr_to_game.values() if gs.player_id == 255]
-        return "ROSTER|" + json.dumps({"players": players, "spectators": spectators}, ensure_ascii=False)
+        teams = {
+            "red": self.engine.team_scores[protocol.TEAM_RED],
+            "blue": self.engine.team_scores[protocol.TEAM_BLUE],
+        }
+        return "ROSTER|" + json.dumps({"players": players, "spectators": spectators, "teams": teams}, ensure_ascii=False)
 
     def _broadcast_tcp(self, line: str, exclude: tuple[str, int] | None = None) -> None:
         for addr in list(self.clients):
@@ -261,26 +268,36 @@ class SnakeServer:
         def reply(msg: str) -> str:
             return ((rid + "|") if rid is not None else "") + msg
 
+        role_tokens = {
+            "SPECTATE": (True, protocol.TEAM_NONE),
+            "FFA": (False, protocol.TEAM_NONE),
+            "RED": (False, protocol.TEAM_RED),
+            "BLUE": (False, protocol.TEAM_BLUE),
+        }
+
         parts = payload.split("|") if payload else []
         spectate = False
+        team = protocol.TEAM_NONE
         name: str | None = None
+
         if not parts:
             if c.addr not in udp_chat_server.sessions:
                 self._enqueue_tcp(c.addr, reply("ERR|3|Chưa đăng nhập hoặc sai trạng thái"))
                 return
             name = udp_chat_server.sessions[c.addr]["name"]
         elif len(parts) == 1:
-            if parts[0].upper() == "SPECTATE":
-                if c.addr not in udp_chat_server.sessions:
-                    self._enqueue_tcp(c.addr, reply("ERR|3|Chưa đăng nhập hoặc sai trạng thái"))
-                    return
+            up = parts[0].upper()
+            if up in role_tokens and c.addr in udp_chat_server.sessions:
                 name = udp_chat_server.sessions[c.addr]["name"]
-                spectate = True
+                spectate, team = role_tokens[up]
+            elif up == "SPECTATE":
+                self._enqueue_tcp(c.addr, reply("ERR|3|Chưa đăng nhập hoặc sai trạng thái"))
+                return
             else:
                 name = parts[0]
-        elif len(parts) == 2 and parts[1].upper() == "SPECTATE":
+        elif len(parts) == 2 and parts[1].upper() in role_tokens:
             name = parts[0]
-            spectate = True
+            spectate, team = role_tokens[parts[1].upper()]
         else:
             self._enqueue_tcp(c.addr, reply("ERR|6|Sai lệnh hoặc cú pháp"))
             return
@@ -312,20 +329,27 @@ class SnakeServer:
             pid = 255
         else:
             try:
-                pid = self.engine.add_player(name)
+                pid = self.engine.add_player(name, team=team)
             except ValueError:
                 self._enqueue_tcp(c.addr, reply("ERR|8|Phòng đã đủ 16 người chơi"))
                 return
 
         token = secrets.randbits(64) or 1
-        gs = GameSession(addr=c.addr, name=name, token=token, player_id=pid)
+        gs = GameSession(addr=c.addr, name=name, token=token, player_id=pid, team=team)
         self.addr_to_game[c.addr] = gs
         self.tokens[token] = gs
 
         self._enqueue_tcp(c.addr, reply(f"TOKEN|{token:016x}|{self.udp_port}|{pid}"))
         self._enqueue_tcp(c.addr, self._roster_payload())
         self._enqueue_tcp(c.addr, "TOP|" + json.dumps(self.leaderboard.top(10), ensure_ascii=False))
-        role_txt = "vào xem trận" if spectate else "tham gia trận"
+        if spectate:
+            role_txt = "vào xem trận"
+        elif team == protocol.TEAM_RED:
+            role_txt = "tham gia Đội Đỏ"
+        elif team == protocol.TEAM_BLUE:
+            role_txt = "tham gia Đội Xanh"
+        else:
+            role_txt = "tham gia trận"
         self._broadcast_tcp(f"SYS|{name} {role_txt}", exclude=c.addr)
         self._broadcast_tcp(self._roster_payload(), exclude=c.addr)
 
@@ -356,6 +380,28 @@ class SnakeServer:
                 self._enqueue_tcp(c.addr, reply("ERR|3|Chưa đăng nhập hoặc sai trạng thái"))
                 return
             self._enqueue_tcp(c.addr, reply("TOP|" + json.dumps(self.leaderboard.top(10), ensure_ascii=False)))
+            return
+
+        if cmd == "TMSG":
+            if c.addr not in udp_chat_server.sessions:
+                self._enqueue_tcp(c.addr, reply("ERR|3|Chưa đăng nhập hoặc sai trạng thái"))
+                return
+            gs = self.addr_to_game.get(c.addr)
+            if gs is None or gs.team not in (protocol.TEAM_RED, protocol.TEAM_BLUE):
+                self._enqueue_tcp(c.addr, reply("ERR|3|Bạn không ở trong đội nào"))
+                return
+            body = payload.strip()
+            if not body:
+                self._enqueue_tcp(c.addr, reply("ERR|6|Sai lệnh hoặc cú pháp"))
+                return
+            if len(body.encode("utf-8")) > protocol.MAX_CONTENT:
+                self._enqueue_tcp(c.addr, reply("ERR|4|Nội dung quá 1000 byte"))
+                return
+            msg_line = f"FROM|{gs.name}|team|{body}"
+            self._enqueue_tcp(c.addr, reply("OK|Đã gửi"))
+            for other_addr, other_gs in list(self.addr_to_game.items()):
+                if other_addr != c.addr and other_gs.team == gs.team:
+                    self._enqueue_tcp(other_addr, msg_line)
             return
 
         if cmd == "RESPAWN":
@@ -530,18 +576,25 @@ class SnakeServer:
             "events": step_res["events"],
         })
 
-        # Send live TCP scoreboard update only when scores changed or every 2 seconds if active
+        # Send live TCP scoreboard update only when scores changed or food eaten
         if step_res["score_changes"] or any(ev["op"] == protocol.EV_MOVE and ev["grew"] for ev in step_res["events"]):
-            score_line = "SCORE|" + json.dumps(self.engine.scoreboard_list(), ensure_ascii=False)
+            score_line = "SCORE|" + json.dumps(self.engine.scoreboard_payload(), ensure_ascii=False)
             for addr in list(self.addr_to_game):
                 self._enqueue_tcp(addr, score_line)
+
+        for f_msg in step_res.get("feed_events") or []:
+            ev_line = f"EVENT|{f_msg}"
+            for addr in list(self.addr_to_game):
+                self._enqueue_tcp(addr, ev_line)
 
         if not any(gs.udp_addr is not None for gs in self.addr_to_game.values()):
             return
 
         server_ms = int((time.monotonic() - self.start_time) * 1000) & 0xFFFFFFFF
         snake_dicts = [self.engine.snakes[pid].to_dict() for pid in sorted(self.engine.snakes)]
-        full_pkt = protocol.pack_state(self.engine.tick, server_ms, self.engine.foods, snake_dicts)
+        full_pkt = protocol.pack_state(
+            self.engine.tick, server_ms, self.engine.foods, snake_dicts, items=self.engine.items
+        )
         is_keyframe = (self.engine.tick % 20 == 0)
         delta_pkt = None if is_keyframe else self._build_delta_packet()
 
@@ -663,6 +716,7 @@ def main() -> None:
     p.add_argument("--udp-port", type=int, default=None)
     p.add_argument("--max-client", type=int, default=200)
     p.add_argument("--loss", type=float, default=0.0)
+    p.add_argument("--walls", choices=["wrap", "solid"], default="wrap")
     p.add_argument("--db", default="leaderboard.db")
     a = p.parse_args()
     if not (0 < a.port < 65536) or (a.udp_port is not None and not (0 < a.udp_port < 65536)):
@@ -682,6 +736,7 @@ def main() -> None:
         max_client=a.max_client,
         loss=a.loss,
         db_path=a.db,
+        wrap_walls=(a.walls == "wrap"),
     )
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGINT, lambda sig, frame: srv.shutdown())

@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # ==============================================================================
-# ĐỒ ÁN LTM14 - CLIENT GIAO DIỆN TKINTER RẮN SĂN MỒI 30 FPS + CHAT + BXH
+# ĐỒ ÁN LTM14 - CLIENT GIAO DIỆN TKINTER RẮN SĂN MỒI 30 FPS + ĐỘI + VẬT PHẨM
 # Nhóm thực hiện : Nhóm 06 (Cổng TCP/UDP: 9006)
 # Người viết     : Nguyễn Văn Khôi (3120224079)
 # Tệp mã nguồn   : snake_client_gui.py
 # Lệnh chạy      : python snake_client_gui.py --host 127.0.0.1 --port 9006 --ten Khoi
+# Chơi theo đội  : python snake_client_gui.py --host 127.0.0.1 --port 9006 --ten Khoi --team RED
 # Tìm server LAN : python snake_client_gui.py --find --port 9006 --ten Khoi
 # Kiểm tra nhanh : python snake_client_gui.py --host 127.0.0.1 --port 9006 --ten Kiem --selftest
 # Nguồn gốc mã   :
 #   - Kế thừa trực tiếp kiến trúc tách luồng mạng – giao diện (root.after) và
 #     hàm hien_thi_tieng_viet() từ gui_chat_client.py (BT7).
-#   - Mở rộng cho LTM14: màn hình vào trận (tìm LAN hoặc nhập IP), sân Canvas
-#     60x40 vẽ 30 khung/giây với nội suy mượt, HUD Ping / Mất gói / Nhịp nhận,
-#     bảng điểm trực tiếp & BXH mọi thời gian, chế độ người xem và chat trong trận.
+#   - Mở rộng cho LTM14: màn hình vào trận (Tự do / Đội Đỏ / Đội Xanh / Xem),
+#     sân Canvas 60x40 30 fps với thân rắn bo tròn nội suy mượt, mắt hướng đi,
+#     3 vật phẩm hỗ trợ (⚡ Tăng tốc, 🛡️ Khiên, ⭐ Mồi Vàng X2), hiệu ứng hạt nổ,
+#     Kill Feed, tỉ số đội, BXH trực tiếp/chung và chat chung/riêng/đội.
 # ==============================================================================
-"""Cross-platform Tkinter GUI client for LTM14 UDP Snake."""
+"""Cross-platform Tkinter arcade GUI client for LTM14 UDP Snake."""
 import argparse
+import math
 import queue
+import random
 import sys
 import threading
 import time
@@ -30,46 +34,79 @@ if hasattr(sys.stderr, "reconfigure"):
 import protocol
 from gui_chat_client import hien_thi_tieng_viet
 from snake_engine import PLAYER_COLORS
-from snake_net import SnakeClientNet, interpolate_snakes, selftest_snake
+from snake_net import SnakeClientNet, interpolate_snakes_smooth, selftest_snake
 from udp_chat_client import discover_server_endpoints
 
-CELL_PX = 13
+CELL_PX = 14
 ARENA_W = protocol.GRID_W * CELL_PX
 ARENA_H = protocol.GRID_H * CELL_PX
 
-BG_ROOT = "#0B1120"
-BG_PANEL = "#111827"
+BG_ROOT = "#070B14"
+BG_PANEL = "#0F172A"
 BG_CARD = "#1E293B"
+BG_ARENA = "#080D1A"
 FG_TEXT = "#F8FAFC"
 FG_MUTED = "#94A3B8"
 ACCENT = "#38BDF8"
+RED_ACCENT = "#EF4444"
+BLUE_ACCENT = "#38BDF8"
+
+EYE_OFFSETS = {
+    protocol.DIR_UP: ((-2.6, -2.5), (2.6, -2.5)),
+    protocol.DIR_DOWN: ((-2.6, 2.5), (2.6, 2.5)),
+    protocol.DIR_LEFT: ((-2.5, -2.6), (-2.5, 2.6)),
+    protocol.DIR_RIGHT: ((2.5, -2.6), (2.5, 2.6)),
+}
+
+ITEM_STYLES = {
+    protocol.ITEM_SPEED: ("#FACC15", "#713F12", "⚡"),
+    protocol.ITEM_SHIELD: ("#38BDF8", "#0C4A6E", "S"),
+    protocol.ITEM_GOLD: ("#F59E0B", "#78350F", "★"),
+}
+
+
+def _team_label(team: int, spectate: bool = False) -> tuple[str, str]:
+    if spectate:
+        return "Người xem", FG_MUTED
+    if team == protocol.TEAM_RED:
+        return "Đội Đỏ", RED_ACCENT
+    if team == protocol.TEAM_BLUE:
+        return "Đội Xanh", BLUE_ACCENT
+    return "Tự do", "#4ADE80"
 
 
 def _connect_dialog(tk, ttk, messagebox, args):
-    """Show clean Vietnamese lobby/connect window and return connected SnakeClientNet or None."""
+    """Show modern Vietnamese lobby/connect window and return connected SnakeClientNet or None."""
     result: dict = {"net": None}
     win = tk.Tk()
     win.title("LTM14 — Rắn săn mồi UDP (Nhóm 06)")
     win.configure(bg=BG_ROOT)
     win.resizable(False, False)
 
-    frame = tk.Frame(win, bg=BG_PANEL, padx=22, pady=20, highlightthickness=1, highlightbackground="#334155")
-    frame.pack(padx=20, pady=20)
+    outer = tk.Frame(win, bg=BG_ROOT, padx=22, pady=22)
+    outer.pack()
 
-    tk.Label(frame, text="Rắn săn mồi nhiều người chơi (UDP)", bg=BG_PANEL, fg=FG_TEXT,
+    # Accent bar
+    tk.Frame(outer, bg=ACCENT, height=3).pack(fill="x")
+
+    frame = tk.Frame(outer, bg=BG_PANEL, padx=24, pady=20, highlightthickness=1, highlightbackground="#1E293B")
+    frame.pack()
+
+    tk.Label(frame, text="RẮN SĂN MỒI ARENA (UDP 20 Hz)", bg=BG_PANEL, fg=FG_TEXT,
              font=("Segoe UI", 14, "bold")).grid(row=0, column=0, columnspan=3, sticky="w")
-    tk.Label(frame, text="Nhập địa chỉ server hoặc bấm Tìm LAN để tự phát hiện", bg=BG_PANEL, fg=FG_MUTED,
+    tk.Label(frame, text="Nhiều người chơi thời gian thực · Đấu đội & Vật phẩm hỗ trợ", bg=BG_PANEL, fg=FG_MUTED,
              font=("Segoe UI", 9)).grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 14))
 
     host_var = tk.StringVar(value=args.host)
     port_var = tk.StringVar(value=str(args.port))
     name_var = tk.StringVar(value=args.ten or "")
-    role_var = tk.StringVar(value="spectate" if args.spectate else "player")
+    default_mode = "SPECTATE" if args.spectate else (args.team or "FFA").upper()
+    mode_var = tk.StringVar(value=default_mode)
     status_var = tk.StringVar(value="")
 
     tk.Label(frame, text="Máy chủ (IP):", bg=BG_PANEL, fg=FG_TEXT, font=("Segoe UI", 10)).grid(row=2, column=0, sticky="w", pady=5)
-    host_entry = tk.Entry(frame, textvariable=host_var, width=22, bg=BG_CARD, fg=FG_TEXT, insertbackground=FG_TEXT, relief="flat")
-    host_entry.grid(row=2, column=1, sticky="ew", padx=(8, 6), pady=5)
+    tk.Entry(frame, textvariable=host_var, width=22, bg=BG_CARD, fg=FG_TEXT, insertbackground=FG_TEXT,
+             relief="flat", font=("Consolas", 10)).grid(row=2, column=1, sticky="ew", padx=(8, 6), pady=5, ipady=4)
 
     def on_discover():
         status_var.set("Đang tìm server trong mạng LAN...")
@@ -103,27 +140,50 @@ def _connect_dialog(tk, ttk, messagebox, args):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    btn_find = tk.Button(frame, text="Tìm LAN", command=on_discover, bg="#1D4ED8", fg=FG_TEXT, relief="flat", padx=10, pady=3)
+    btn_find = tk.Button(frame, text="Tìm LAN", command=on_discover, bg="#1D4ED8", fg=FG_TEXT,
+                         activebackground="#2563EB", activeforeground=FG_TEXT, relief="flat",
+                         font=("Segoe UI", 9, "bold"), padx=12, pady=4, cursor="hand2")
     btn_find.grid(row=2, column=2, pady=5)
 
     tk.Label(frame, text="Cổng (TCP/UDP):", bg=BG_PANEL, fg=FG_TEXT, font=("Segoe UI", 10)).grid(row=3, column=0, sticky="w", pady=5)
-    tk.Entry(frame, textvariable=port_var, width=22, bg=BG_CARD, fg=FG_TEXT, insertbackground=FG_TEXT, relief="flat").grid(
-        row=3, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=5
-    )
+    tk.Entry(frame, textvariable=port_var, width=22, bg=BG_CARD, fg=FG_TEXT, insertbackground=FG_TEXT,
+             relief="flat", font=("Consolas", 10)).grid(row=3, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=5, ipady=4)
 
     tk.Label(frame, text="Tên hiển thị:", bg=BG_PANEL, fg=FG_TEXT, font=("Segoe UI", 10)).grid(row=4, column=0, sticky="w", pady=5)
-    name_entry = tk.Entry(frame, textvariable=name_var, width=22, bg=BG_CARD, fg=FG_TEXT, insertbackground=FG_TEXT, relief="flat")
-    name_entry.grid(row=4, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=5)
+    name_entry = tk.Entry(frame, textvariable=name_var, width=22, bg=BG_CARD, fg=FG_TEXT, insertbackground=FG_TEXT,
+                          relief="flat", font=("Segoe UI", 10))
+    name_entry.grid(row=4, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=5, ipady=4)
 
-    role_row = tk.Frame(frame, bg=BG_PANEL)
-    role_row.grid(row=5, column=0, columnspan=3, sticky="w", pady=(8, 4))
-    tk.Label(role_row, text="Chế độ:", bg=BG_PANEL, fg=FG_TEXT, font=("Segoe UI", 10)).pack(side="left", padx=(0, 12))
-    tk.Radiobutton(role_row, text="Người chơi", variable=role_var, value="player", bg=BG_PANEL, fg=FG_TEXT,
-                   selectcolor=BG_CARD, activebackground=BG_PANEL, activeforeground=FG_TEXT).pack(side="left", padx=(0, 12))
-    tk.Radiobutton(role_row, text="Người xem", variable=role_var, value="spectate", bg=BG_PANEL, fg=FG_TEXT,
-                   selectcolor=BG_CARD, activebackground=BG_PANEL, activeforeground=FG_TEXT).pack(side="left")
+    tk.Label(frame, text="Chế độ / Đội:", bg=BG_PANEL, fg=FG_TEXT, font=("Segoe UI", 10)).grid(row=5, column=0, sticky="nw", pady=(10, 4))
+    mode_grid = tk.Frame(frame, bg=BG_PANEL)
+    mode_grid.grid(row=5, column=1, columnspan=2, sticky="w", padx=(8, 0), pady=(8, 4))
 
-    tk.Label(frame, textvariable=status_var, bg=BG_PANEL, fg=ACCENT, font=("Segoe UI", 9)).grid(row=6, column=0, columnspan=3, sticky="w", pady=(4, 8))
+    modes = [
+        ("Tự do (FFA)", "FFA", "#4ADE80"),
+        ("Đội Đỏ", "RED", RED_ACCENT),
+        ("Đội Xanh", "BLUE", BLUE_ACCENT),
+        ("Người xem", "SPECTATE", FG_MUTED),
+    ]
+    for idx, (lbl, val, fg_c) in enumerate(modes):
+        r, c = divmod(idx, 2)
+        tk.Radiobutton(
+            mode_grid, text=lbl, variable=mode_var, value=val,
+            bg=BG_PANEL, fg=fg_c, selectcolor=BG_CARD,
+            activebackground=BG_PANEL, activeforeground=fg_c,
+            font=("Segoe UI", 9, "bold"),
+        ).grid(row=r, column=c, sticky="w", padx=(0, 14), pady=2)
+
+    # Power-up legend card
+    legend = tk.Frame(frame, bg="#131D31", padx=10, pady=8, highlightthickness=1, highlightbackground="#1E293B")
+    legend.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(10, 6))
+    tk.Label(legend, text="Vật phẩm trên sân:", bg="#131D31", fg=FG_MUTED, font=("Segoe UI", 8, "bold")).pack(anchor="w")
+    tk.Label(
+        legend,
+        text="⚡ Tăng tốc 2x (5s)   ·   [S] Khiên giáp (6s)   ·   ★ Mồi Vàng +30 & X2 (8s)",
+        bg="#131D31", fg="#E2E8F0", font=("Segoe UI", 8),
+    ).pack(anchor="w", pady=(2, 0))
+
+    tk.Label(frame, textvariable=status_var, bg=BG_PANEL, fg=ACCENT, font=("Segoe UI", 9)).grid(row=7, column=0, columnspan=3, sticky="w", pady=(2, 6))
 
     def on_connect(event=None):
         h = host_var.get().strip()
@@ -142,27 +202,33 @@ def _connect_dialog(tk, ttk, messagebox, args):
             messagebox.showerror("Tên không hợp lệ", "Tên dài 1–20 ký tự, không chứa '|' và ký tự điều khiển.", parent=win)
             return
 
+        chosen = mode_var.get()
+        is_spec = (chosen == "SPECTATE")
+        team_arg = "FFA" if is_spec else chosen
+
         btn_join.configure(state="disabled")
         status_var.set("Đang kết nối tới server...")
         win.update_idletasks()
+        net = None
         try:
             net = SnakeClientNet(h, p, udp_port=args.udp_port, loss=args.loss)
-            net.join(n, spectate=(role_var.get() == "spectate"), timeout=5.0)
+            net.join(n, spectate=is_spec, team=team_arg, timeout=5.0)
             result["net"] = net
             win.destroy()
         except (OSError, TimeoutError, RuntimeError, ConnectionError) as exc:
             btn_join.configure(state="normal")
             status_var.set("")
-            try:
-                if "net" in locals() and net is not None:
+            if net is not None:
+                try:
                     net.close()
-            except Exception:
-                pass
+                except Exception:
+                    pass
             messagebox.showerror("Không thể vào trận", f"Không kết nối hoặc vào trận được:\n{exc}", parent=win)
 
-    btn_join = tk.Button(frame, text="Vào trận", command=on_connect, bg="#16A34A", fg=FG_TEXT,
-                         font=("Segoe UI", 10, "bold"), relief="flat", padx=16, pady=6)
-    btn_join.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+    btn_join = tk.Button(frame, text="VÀO TRẬN NGAY", command=on_connect, bg="#16A34A", fg=FG_TEXT,
+                         activebackground="#15803D", activeforeground=FG_TEXT,
+                         font=("Segoe UI", 10, "bold"), relief="flat", padx=16, pady=8, cursor="hand2")
+    btn_join.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(4, 0))
     win.bind("<Return>", on_connect)
     name_entry.focus_set()
 
@@ -173,44 +239,65 @@ def _connect_dialog(tk, ttk, messagebox, args):
 
 
 def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
-    """Launch main 30 fps Tkinter arena + scoreboard + in-match chat window."""
+    """Launch main 30 fps Tkinter arcade arena + team HUD + power-ups + particles + chat."""
     root = tk.Tk()
-    role_label = "Người xem" if net.spectate else "Người chơi"
-    root.title(f"Rắn săn mồi UDP — {net.name} ({role_label})")
+    role_text, role_color = _team_label(net.team, net.spectate)
+    root.title(f"Rắn săn mồi Arena UDP — {net.name} ({role_text})")
     root.configure(bg=BG_ROOT)
 
-    # Top HUD Bar
-    hud = tk.Frame(root, bg=BG_PANEL, padx=12, pady=8, highlightthickness=1, highlightbackground="#1E293B")
-    hud.pack(fill="x", padx=10, pady=(10, 6))
+    # Top HUD Strip
+    hud = tk.Frame(root, bg=BG_PANEL, padx=14, pady=9, highlightthickness=1, highlightbackground="#1E293B")
+    hud.pack(fill="x", padx=12, pady=(10, 6))
 
-    my_color = PLAYER_COLORS[net.player_id % len(PLAYER_COLORS)] if (net.player_id is not None and net.player_id < 16) else FG_MUTED
-    tk.Label(hud, text=f"{net.name} ({role_label})", bg=BG_PANEL, fg=my_color, font=("Segoe UI", 11, "bold")).pack(side="left")
+    hud_left = tk.Frame(hud, bg=BG_PANEL)
+    hud_left.pack(side="left")
 
-    status_lbl = tk.Label(hud, text="Đang chờ dữ liệu...", bg=BG_PANEL, fg=FG_MUTED, font=("Segoe UI", 10))
-    status_lbl.pack(side="left", padx=(18, 0))
+    tk.Label(hud_left, text=f"{net.name}", bg=BG_PANEL, fg=FG_TEXT, font=("Segoe UI", 11, "bold")).pack(side="left")
+    tk.Label(hud_left, text=f" {role_text} ", bg=BG_CARD, fg=role_color, font=("Segoe UI", 9, "bold"), padx=6, pady=2).pack(side="left", padx=(8, 12))
 
-    metrics_lbl = tk.Label(hud, text="Ping: -- ms  |  Mất gói: --%  |  Nhịp nhận: --/s  |  Tick: #0",
-                           bg=BG_PANEL, fg=ACCENT, font=("Consolas", 10))
+    status_lbl = tk.Label(hud_left, text="Đang kết nối luồng UDP...", bg=BG_PANEL, fg=FG_MUTED, font=("Segoe UI", 10))
+    status_lbl.pack(side="left")
+
+    # Center Team Scoreboard Pill
+    team_bar = tk.Frame(hud, bg="#131D31", padx=10, pady=3, highlightthickness=1, highlightbackground="#1E293B")
+    team_bar.pack(side="left", padx=(20, 0))
+    red_lbl = tk.Label(team_bar, text="ĐỎ 0", bg="#131D31", fg=RED_ACCENT, font=("Segoe UI", 10, "bold"))
+    red_lbl.pack(side="left")
+    tk.Label(team_bar, text="  vs  ", bg="#131D31", fg=FG_MUTED, font=("Segoe UI", 9)).pack(side="left")
+    blue_lbl = tk.Label(team_bar, text="0 XANH", bg="#131D31", fg=BLUE_ACCENT, font=("Segoe UI", 10, "bold"))
+    blue_lbl.pack(side="left")
+
+    # Right Network Metrics
+    metrics_lbl = tk.Label(hud, text="Ping: -- ms  |  Mất gói: --%  |  Nhịp: --/s  |  #0",
+                           bg=BG_PANEL, fg=ACCENT, font=("Consolas", 9, "bold"))
     metrics_lbl.pack(side="right")
 
-    # Main Split Body: Canvas Left, Sidebar Right
+    # Main Split Body
     body = tk.Frame(root, bg=BG_ROOT)
-    body.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+    body.pack(fill="both", expand=True, padx=12, pady=(0, 12))
 
-    arena_frame = tk.Frame(body, bg=BG_CARD, padx=2, pady=2)
-    arena_frame.pack(side="left", fill="none", expand=False)
-    canvas = tk.Canvas(arena_frame, width=ARENA_W, height=ARENA_H, bg="#0F172A", highlightthickness=0)
+    arena_wrap = tk.Frame(body, bg="#1E3A5F", padx=2, pady=2)
+    arena_wrap.pack(side="left", fill="none", expand=False)
+    canvas = tk.Canvas(arena_wrap, width=ARENA_W, height=ARENA_H, bg=BG_ARENA, highlightthickness=0)
     canvas.pack()
 
-    # Draw subtle background grid once with static tag
-    for gx in range(0, ARENA_W + 1, CELL_PX):
-        canvas.create_line(gx, 0, gx, ARENA_H, fill="#162033", tags="grid")
-    for gy in range(0, ARENA_H + 1, CELL_PX):
-        canvas.create_line(0, gy, ARENA_W, gy, fill="#162033", tags="grid")
+    # Subtle modern dot-grid + portal dashed border drawn once on static tag
+    for gx in range(CELL_PX * 2, ARENA_W, CELL_PX * 2):
+        for gy in range(CELL_PX * 2, ARENA_H, CELL_PX * 2):
+            canvas.create_oval(gx - 1, gy - 1, gx + 1, gy + 1, fill="#1B2840", outline="", tags="grid")
+    canvas.create_rectangle(2, 2, ARENA_W - 2, ARENA_H - 2, outline="#0EA5E9", width=2, dash=(8, 6), tags="grid")
 
-    sidebar = tk.Frame(body, bg=BG_ROOT, width=320)
-    sidebar.pack(side="left", fill="both", expand=True, padx=(10, 0))
+    # Right Sidebar
+    sidebar = tk.Frame(body, bg=BG_ROOT, width=330)
+    sidebar.pack(side="left", fill="both", expand=True, padx=(12, 0))
     sidebar.pack_propagate(False)
+
+    # Power-Up Legend Pill in Sidebar
+    buff_bar = tk.Frame(sidebar, bg=BG_PANEL, padx=10, pady=6, highlightthickness=1, highlightbackground="#1E293B")
+    buff_bar.pack(fill="x", pady=(0, 8))
+    buff_lbl = tk.Label(buff_bar, text="Hiệu ứng: Không có · Ăn ⚡ / [S] / ★ trên sân!",
+                        bg=BG_PANEL, fg=FG_MUTED, font=("Segoe UI", 9))
+    buff_lbl.pack(anchor="w")
 
     # Notebook: Live Scoreboard + All-Time Leaderboard
     style = ttk.Style()
@@ -219,7 +306,7 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
     except tk.TclError:
         pass
     style.configure("TNotebook", background=BG_ROOT, borderwidth=0)
-    style.configure("TNotebook.Tab", background=BG_CARD, foreground=FG_TEXT, padding=[10, 4])
+    style.configure("TNotebook.Tab", background=BG_CARD, foreground=FG_TEXT, padding=[12, 5], font=("Segoe UI", 9, "bold"))
     style.map("TNotebook.Tab", background=[("selected", "#1D4ED8")])
 
     tabs = ttk.Notebook(sidebar)
@@ -231,31 +318,31 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
     tabs.add(tab_top, text="BXH chung")
 
     live_text = tk.Text(tab_live, height=11, bg=BG_PANEL, fg=FG_TEXT, font=("Consolas", 9),
-                        state="disabled", relief="flat", padx=6, pady=6)
+                        state="disabled", relief="flat", padx=8, pady=6)
     live_text.pack(fill="both", expand=True)
 
     top_ctrl = tk.Frame(tab_top, bg=BG_PANEL)
-    top_ctrl.pack(fill="x", padx=6, pady=(4, 0))
+    top_ctrl.pack(fill="x", padx=8, pady=(6, 0))
     tk.Button(top_ctrl, text="Làm mới BXH", command=net.request_top, bg="#334155", fg=FG_TEXT,
-              relief="flat", font=("Segoe UI", 8), padx=8, pady=2).pack(side="right")
+              relief="flat", font=("Segoe UI", 8, "bold"), padx=10, pady=2, cursor="hand2").pack(side="right")
     top_text = tk.Text(tab_top, height=9, bg=BG_PANEL, fg=FG_TEXT, font=("Consolas", 9),
-                       state="disabled", relief="flat", padx=6, pady=4)
+                       state="disabled", relief="flat", padx=8, pady=4)
     top_text.pack(fill="both", expand=True)
 
     # Chat Panel
-    chat_box = tk.Frame(sidebar, bg=BG_PANEL, padx=8, pady=8, highlightthickness=1, highlightbackground="#1E293B")
+    chat_box = tk.Frame(sidebar, bg=BG_PANEL, padx=10, pady=8, highlightthickness=1, highlightbackground="#1E293B")
     chat_box.pack(fill="both", expand=True)
-    tk.Label(chat_box, text="Chat trong trận (@tên nội dung | Esc điều khiển rắn)",
+    tk.Label(chat_box, text="Chat: chung | !đội | @tên riêng | Esc về điều khiển",
              bg=BG_PANEL, fg=FG_MUTED, font=("Segoe UI", 8)).pack(anchor="w", pady=(0, 4))
 
-    chat_view = tk.Text(chat_box, state="disabled", bg="#0F172A", fg=FG_TEXT, wrap="word",
-                        font=("Segoe UI", 9), relief="flat", padx=6, pady=6)
+    chat_view = tk.Text(chat_box, state="disabled", bg="#080D1A", fg=FG_TEXT, wrap="word",
+                        font=("Segoe UI", 9), relief="flat", padx=8, pady=6)
     chat_view.pack(fill="both", expand=True)
 
     chat_row = tk.Frame(chat_box, bg=BG_PANEL)
     chat_row.pack(fill="x", pady=(6, 0))
-    chat_entry = tk.Entry(chat_row, bg=BG_CARD, fg=FG_TEXT, insertbackground=FG_TEXT, relief="flat")
-    chat_entry.pack(side="left", fill="x", expand=True, ipady=4)
+    chat_entry = tk.Entry(chat_row, bg=BG_CARD, fg=FG_TEXT, insertbackground=FG_TEXT, relief="flat", font=("Segoe UI", 9))
+    chat_entry.pack(side="left", fill="x", expand=True, ipady=5)
 
     def append_chat(msg: str):
         if not msg:
@@ -275,11 +362,13 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
         chat_entry.delete(0, "end")
         canvas.focus_set()
 
-    tk.Button(chat_row, text="Gửi", command=on_send_chat, bg="#1D4ED8", fg=FG_TEXT, relief="flat", padx=10, pady=3).pack(side="left", padx=(6, 0))
+    tk.Button(chat_row, text="Gửi", command=on_send_chat, bg="#1D4ED8", fg=FG_TEXT,
+              activebackground="#2563EB", activeforeground=FG_TEXT,
+              relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=4, cursor="hand2").pack(side="left", padx=(6, 0))
     chat_entry.bind("<Return>", on_send_chat)
     chat_entry.bind("<Escape>", lambda e: canvas.focus_set())
 
-    # Keyboard Steering on Canvas / Window (when not typing in chat_entry)
+    # Keyboard Controls
     key_map = {
         "Up": protocol.DIR_UP, "w": protocol.DIR_UP, "W": protocol.DIR_UP,
         "Right": protocol.DIR_RIGHT, "d": protocol.DIR_RIGHT, "D": protocol.DIR_RIGHT,
@@ -300,9 +389,28 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
     canvas.bind("<Button-1>", lambda e: canvas.focus_set())
     canvas.focus_set()
 
+    # Client-side visual state (particles & previous frame diff)
+    particles: list[list] = []  # [px, py, vx, vy, color, ttl, max_ttl, radius]
+    prng = random.Random()
+    prev_food_set: set[tuple[int, int]] = set()
+    prev_item_map: dict[tuple[int, int], int] = {}
+    prev_alive_bodies: dict[int, tuple[list[tuple[int, int]], str]] = {}
+
     connection_closed = False
     last_score_sig = None
     last_top_sig = None
+    frame_idx = 0
+
+    def spawn_burst(gx: float, gy: float, color: str, count: int, speed: float = 2.4, radius: float = 2.8):
+        cx = gx * CELL_PX + CELL_PX / 2
+        cy = gy * CELL_PX + CELL_PX / 2
+        for _ in range(count):
+            if len(particles) >= 85:
+                particles.pop(0)
+            ang = prng.uniform(0.0, math.tau)
+            spd = prng.uniform(speed * 0.4, speed)
+            ttl = prng.uniform(8.0, 15.0)
+            particles.append([cx, cy, math.cos(ang) * spd, math.sin(ang) * spd, color, ttl, ttl, radius])
 
     def _set_readonly_text(widget, content: str):
         widget.configure(state="normal")
@@ -311,8 +419,10 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
         widget.configure(state="disabled")
 
     def render_loop():
-        nonlocal connection_closed, last_score_sig, last_top_sig
-        # Drain TCP chat/system events
+        nonlocal connection_closed, last_score_sig, last_top_sig, frame_idx
+        nonlocal prev_food_set, prev_item_map, prev_alive_bodies
+        frame_idx += 1
+
         while True:
             try:
                 item = net.chat_events.get_nowait()
@@ -327,29 +437,92 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
                 break
             append_chat(hien_thi_tieng_viet(item))
 
-        # Render Arena & Metrics at 30 fps
-        prev_s, curr_s, recv_ts, metrics = net.render_snapshot()
+        _, curr_s, _, metrics = net.render_snapshot()
         loss_pct = metrics["loss_pct"]
         ping_ms = metrics["ping_ms"]
         loss_color = "#4ADE80" if loss_pct < 2.0 else ("#FBBF24" if loss_pct < 12.0 else "#F87171")
         metrics_lbl.configure(
-            text=f"Ping: {ping_ms:.0f} ms  |  Mất gói: {loss_pct:.1f}%  |  Nhịp nhận: {metrics['rx_tps']}/s  |  Tick: #{metrics['tick']}",
+            text=f"Ping: {ping_ms:.0f} ms  |  Mất gói: {loss_pct:.1f}%  |  Nhịp: {metrics['rx_tps']}/s  |  #{metrics['tick']}",
             fg=loss_color,
         )
 
-        if curr_s is not None:
-            alpha = min(1.0, max(0.0, (time.monotonic() - recv_ts) / 0.05))
-            interp_bodies = interpolate_snakes(prev_s, curr_s, alpha)
+        t_scores = metrics.get("team_scores") or {"red": 0, "blue": 0}
+        red_lbl.configure(text=f"ĐỎ {t_scores.get('red', 0)}")
+        blue_lbl.configure(text=f"{t_scores.get('blue', 0)} XANH")
 
-            canvas.delete("dyn")
-            for fx, fy in curr_s.get("foods", []):
-                x0 = fx * CELL_PX + 2
-                y0 = fy * CELL_PX + 2
-                canvas.create_oval(x0, y0, x0 + CELL_PX - 4, y0 + CELL_PX - 4,
-                                   fill="#F43F5E", outline="#FDA4AF", width=1, tags="dyn")
+        if curr_s is not None:
+            now = time.monotonic()
+            pulse = 0.5 + 0.5 * math.sin(frame_idx * 0.22)
+            interp_bodies = interpolate_snakes_smooth(curr_s, metrics.get("snake_motion") or {}, now)
 
             players_meta = (metrics["roster"] or {}).get("players", {})
             curr_snakes = curr_s.get("snakes", {})
+
+            # Detect eaten food / items / deaths for client-side particle bursts
+            curr_foods = set(curr_s.get("foods", []))
+            if prev_food_set:
+                for fx, fy in (prev_food_set - curr_foods):
+                    spawn_burst(fx, fy, "#FB7185", count=6, speed=2.1, radius=2.5)
+            prev_food_set = curr_foods
+
+            curr_items = {(ix, iy): itype for ix, iy, itype in curr_s.get("items", [])}
+            if prev_item_map:
+                for (ix, iy), itype in prev_item_map.items():
+                    if (ix, iy) not in curr_items:
+                        icolor = ITEM_STYLES.get(itype, ("#FACC15", "#000", "?"))[0]
+                        spawn_burst(ix, iy, icolor, count=12, speed=3.0, radius=3.2)
+            prev_item_map = curr_items
+
+            new_alive: dict[int, tuple[list[tuple[int, int]], str]] = {}
+            for pid, s_info in curr_snakes.items():
+                meta = players_meta.get(str(pid), {})
+                color = meta.get("color") or PLAYER_COLORS[pid % len(PLAYER_COLORS)]
+                if s_info.get("alive") and s_info.get("body"):
+                    new_alive[pid] = (s_info["body"], color)
+            for pid, (old_body, old_color) in prev_alive_bodies.items():
+                if pid not in new_alive and old_body:
+                    for seg_x, seg_y in old_body[:6]:
+                        spawn_burst(seg_x, seg_y, old_color, count=4, speed=3.2, radius=3.0)
+            prev_alive_bodies = new_alive
+
+            # Find current #1 leader for crown marker
+            leader_pid = None
+            best_sc = 0
+            for pid, s_info in curr_snakes.items():
+                if s_info.get("score", 0) > best_sc:
+                    best_sc = s_info["score"]
+                    leader_pid = pid
+
+            canvas.delete("dyn")
+
+            # 1. Draw Food Pellets (pulsing coral orb with glint)
+            food_r = 3.6 + 1.0 * pulse
+            for fx, fy in curr_s.get("foods", []):
+                cx = fx * CELL_PX + CELL_PX / 2
+                cy = fy * CELL_PX + CELL_PX / 2
+                canvas.create_oval(cx - food_r - 2, cy - food_r - 2, cx + food_r + 2, cy + food_r + 2,
+                                   fill="#3B1528", outline="", tags="dyn")
+                canvas.create_oval(cx - food_r, cy - food_r, cx + food_r, cy + food_r,
+                                   fill="#F43F5E", outline="#FDA4AF", width=1, tags="dyn")
+                canvas.create_oval(cx - 2.0, cy - 2.2, cx - 0.4, cy - 0.6, fill="#FFF1F2", outline="", tags="dyn")
+
+            # 2. Draw Power-Up Items (halo + geometric shape + crisp symbol)
+            item_r = 6.0 + 1.4 * pulse
+            for ix, iy, itype in curr_s.get("items", []):
+                cx = ix * CELL_PX + CELL_PX / 2
+                cy = iy * CELL_PX + CELL_PX / 2
+                fg_i, bg_i, sym = ITEM_STYLES.get(itype, ("#FACC15", "#713F12", "?"))
+                canvas.create_oval(cx - item_r - 3, cy - item_r - 3, cx + item_r + 3, cy + item_r + 3,
+                                   fill="", outline=fg_i, width=1, tags="dyn")
+                if itype == protocol.ITEM_SPEED:
+                    pts = [cx, cy - item_r, cx + item_r, cy, cx, cy + item_r, cx - item_r, cy]
+                    canvas.create_polygon(pts, fill=bg_i, outline=fg_i, width=2, tags="dyn")
+                else:
+                    canvas.create_oval(cx - item_r, cy - item_r, cx + item_r, cy + item_r,
+                                       fill=bg_i, outline=fg_i, width=2, tags="dyn")
+                canvas.create_text(cx, cy, text=sym, fill=fg_i, font=("Segoe UI", 8, "bold"), tags="dyn")
+
+            # 3. Draw Snakes (tapered smooth circles + power-up auras + directional eyes)
             for pid, coords in interp_bodies.items():
                 meta = players_meta.get(str(pid), {})
                 color = meta.get("color") or PLAYER_COLORS[pid % len(PLAYER_COLORS)]
@@ -357,60 +530,136 @@ def run_arena_gui(tk, ttk, messagebox, net: SnakeClientNet) -> None:
                 s_info = curr_snakes.get(pid, {})
                 is_me = (pid == net.player_id)
                 shield = s_info.get("shield", False)
+                boost = s_info.get("boost", False)
+                dbl = s_info.get("double_score", False)
+                team = s_info.get("team", meta.get("team", protocol.TEAM_NONE))
+                heading = s_info.get("heading", protocol.DIR_RIGHT)
+                n_seg = len(coords)
 
-                # Draw body tail -> head
-                for idx in range(len(coords) - 1, 0, -1):
-                    cx, cy = coords[idx]
-                    px0 = cx * CELL_PX + 1.5
-                    py0 = cy * CELL_PX + 1.5
-                    canvas.create_rectangle(
-                        px0, py0, px0 + CELL_PX - 3, py0 + CELL_PX - 3,
-                        fill=color, outline="#FFFFFF" if is_me else "#0F172A", width=1, tags="dyn"
-                    )
+                if boost and frame_idx % 2 == 0 and coords:
+                    tx, ty = coords[-1]
+                    spawn_burst(tx, ty, "#FACC15", count=1, speed=1.0, radius=2.0)
 
-                hx, hy = coords[0]
-                hx0 = hx * CELL_PX + 0.5
-                hy0 = hy * CELL_PX + 0.5
-                outline = "#38BDF8" if shield else ("#FFFFFF" if is_me else "#0F172A")
-                canvas.create_rectangle(
-                    hx0, hy0, hx0 + CELL_PX - 1, hy0 + CELL_PX - 1,
-                    fill=color, outline=outline, width=2 if (is_me or shield) else 1, tags="dyn"
-                )
+                # Tapered segments from tail -> neck
+                for idx in range(n_seg - 1, 0, -1):
+                    cx = coords[idx][0] * CELL_PX + CELL_PX / 2
+                    cy = coords[idx][1] * CELL_PX + CELL_PX / 2
+                    t_ratio = 1.0 - (idx / max(1, n_seg))
+                    rad = CELL_PX * (0.34 + 0.16 * t_ratio)
+                    seg_outline = "#FACC15" if boost else ("#E2E8F0" if is_me else "#080D1A")
+                    canvas.create_oval(cx - rad, cy - rad, cx + rad, cy + rad,
+                                       fill=color, outline=seg_outline, width=1, tags="dyn")
+
+                # Head with aura, directional eyes & label
+                hx = coords[0][0] * CELL_PX + CELL_PX / 2
+                hy = coords[0][1] * CELL_PX + CELL_PX / 2
+                hrad = CELL_PX * 0.54
+                if shield:
+                    sr = hrad + 3.5 + pulse * 1.5
+                    canvas.create_oval(hx - sr, hy - sr, hx + sr, hy + sr,
+                                       fill="", outline="#38BDF8", width=2, tags="dyn")
+                elif dbl:
+                    dr = hrad + 3.0 + pulse * 1.2
+                    canvas.create_oval(hx - dr, hy - dr, hx + dr, hy + dr,
+                                       fill="", outline="#E879F9", width=2, tags="dyn")
+                elif boost:
+                    br = hrad + 2.5 + pulse * 1.2
+                    canvas.create_oval(hx - br, hy - br, hx + br, hy + br,
+                                       fill="", outline="#FACC15", width=2, tags="dyn")
+
+                head_outline = "#FFFFFF" if is_me else ("#FACC15" if pid == leader_pid else "#080D1A")
+                canvas.create_oval(hx - hrad, hy - hrad, hx + hrad, hy + hrad,
+                                   fill=color, outline=head_outline, width=2 if is_me else 1, tags="dyn")
+
+                # Eyes oriented by heading
+                for ex_off, ey_off in EYE_OFFSETS.get(heading, EYE_OFFSETS[protocol.DIR_RIGHT]):
+                    ex, ey = hx + ex_off, hy + ey_off
+                    canvas.create_oval(ex - 2.1, ey - 2.1, ex + 2.1, ey + 2.1, fill="#FFFFFF", outline="", tags="dyn")
+                    canvas.create_oval(ex - 1.0, ey - 1.0, ex + 1.0, ey + 1.0, fill="#090E1A", outline="", tags="dyn")
+
+                tag_prefix = "★ " if pid == leader_pid else ""
+                team_tag = "[Đ] " if team == protocol.TEAM_RED else ("[X] " if team == protocol.TEAM_BLUE else "")
+                label_color = "#FFFFFF" if is_me else (RED_ACCENT if team == protocol.TEAM_RED else (BLUE_ACCENT if team == protocol.TEAM_BLUE else "#CBD5E1"))
                 canvas.create_text(
-                    hx * CELL_PX + CELL_PX / 2, max(8, hy * CELL_PX - 7),
-                    text=pname, fill="#FFFFFF" if is_me else "#CBD5E1",
-                    font=("Segoe UI", 8, "bold" if is_me else "normal"), tags="dyn"
+                    hx, max(10, hy - hrad - 8),
+                    text=f"{tag_prefix}{team_tag}{pname}",
+                    fill=label_color,
+                    font=("Segoe UI", 8, "bold" if is_me else "normal"),
+                    tags="dyn",
                 )
 
+            # 4. Update & Draw Particles
+            alive_particles = []
+            for p in particles:
+                p[0] += p[2]
+                p[1] += p[3]
+                p[2] *= 0.90
+                p[3] *= 0.90
+                p[5] -= 1.0
+                if p[5] > 0:
+                    alive_particles.append(p)
+                    r = p[7] * (p[5] / p[6])
+                    canvas.create_oval(p[0] - r, p[1] - r, p[0] + r, p[1] + r, fill=p[4], outline="", tags="dyn")
+            particles[:] = alive_particles
+
+            # 5. Floating Kill Feed (top-left of canvas)
+            feed_list = metrics.get("feed") or []
+            for f_idx, f_msg in enumerate(feed_list):
+                fy = 12 + f_idx * 24
+                w_est = min(380, max(150, len(f_msg) * 7 + 20))
+                canvas.create_rectangle(10, fy, 10 + w_est, fy + 20, fill="#0F172A", outline="#334155", width=1, tags="dyn")
+                canvas.create_text(18, fy + 10, text=f_msg, anchor="w", fill="#F8FAFC", font=("Segoe UI", 8, "bold"), tags="dyn")
+
+            # 6. HUD Status & Active Power-Up Indicator + Death Banner
             if not connection_closed:
                 if net.spectate:
-                    status_lbl.configure(text=f"Đang xem ({len(curr_snakes)} người chơi)", fg=FG_MUTED)
+                    status_lbl.configure(text=f"Đang xem ({len(curr_snakes)} rắn trên sân)", fg=FG_MUTED)
+                    buff_lbl.configure(text="Chế độ Người xem · Theo dõi trực tiếp 20 Hz", fg=FG_MUTED)
                 elif net.player_id in curr_snakes:
                     me = curr_snakes[net.player_id]
                     if me.get("alive"):
+                        active_buffs = []
+                        if me.get("boost"):
+                            active_buffs.append("⚡ TĂNG TỐC 2x")
                         if me.get("shield"):
-                            status_lbl.configure(text="Khiên hồi sinh (miễn va chạm rắn)", fg="#38BDF8")
+                            active_buffs.append("🛡️ KHIÊN GIÁP")
+                        if me.get("double_score"):
+                            active_buffs.append("★ X2 ĐIỂM")
+                        if active_buffs:
+                            buff_lbl.configure(text="Đang bật: " + "  ·  ".join(active_buffs), fg="#FACC15")
                         else:
-                            status_lbl.configure(text=f"Đang chơi — Điểm: {me.get('score', 0)}", fg="#4ADE80")
+                            buff_lbl.configure(text="Hiệu ứng: Không có · Ăn ⚡ / [S] / ★ trên sân!", fg=FG_MUTED)
+                        status_lbl.configure(text=f"Điểm: {me.get('score', 0)} · Dài: {len(me.get('body', []))}", fg="#4ADE80")
                     else:
                         rsec = me.get("respawn_sec", 1)
-                        status_lbl.configure(text=f"Đã va chạm! Hồi sinh sau ~{rsec}s (Space/R)", fg="#FBBF24")
+                        status_lbl.configure(text=f"Hồi sinh sau ~{rsec}s (Space / R)", fg="#FBBF24")
+                        buff_lbl.configure(text="Đã va chạm! Bấm Space hoặc R để hồi sinh nhanh", fg="#FBBF24")
+                        # Crisp death overlay card on canvas
+                        bx0, by0, bx1, by1 = ARENA_W / 2 - 190, ARENA_H / 2 - 36, ARENA_W / 2 + 190, ARENA_H / 2 + 36
+                        canvas.create_rectangle(bx0, by0, bx1, by1, fill="#0F172A", outline="#F59E0B", width=2, tags="dyn")
+                        canvas.create_text(ARENA_W / 2, ARENA_H / 2 - 11, text="BẠN ĐÃ VA CHẠM!",
+                                           fill="#FBBF24", font=("Segoe UI", 12, "bold"), tags="dyn")
+                        canvas.create_text(ARENA_W / 2, ARENA_H / 2 + 14,
+                                           text=f"Tự hồi sinh sau ~{rsec}s · Bấm Space hoặc R để vào nhanh",
+                                           fill="#E2E8F0", font=("Segoe UI", 9), tags="dyn")
 
-            # Live Scoreboard text
+            # 7. Live Scoreboard Table
             sb_rows = []
             for pid, s in curr_snakes.items():
                 meta = players_meta.get(str(pid), {})
                 pname = meta.get("name") or f"P{pid}"
-                sb_rows.append((s.get("score", 0), len(s.get("body", [])), s.get("alive", False), pid == net.player_id, pname))
-            sb_rows.sort(key=lambda r: (-r[0], -r[1], r[4]))
+                tm = s.get("team", meta.get("team", protocol.TEAM_NONE))
+                t_tag = "Đỏ" if tm == protocol.TEAM_RED else ("Xn" if tm == protocol.TEAM_BLUE else "TD")
+                sb_rows.append((s.get("score", 0), len(s.get("body", [])), s.get("alive", False), pid == net.player_id, t_tag, pname))
+            sb_rows.sort(key=lambda r: (-r[0], -r[1], r[5]))
             if sb_rows != last_score_sig:
                 last_score_sig = list(sb_rows)
-                lines = [f"{'#':<2} {'Tên':<13} {'Điểm':>5} {'Dài':>4} {'TT'}"]
-                lines.append("-" * 32)
-                for idx, (sc, ln, alv, is_me, pname) in enumerate(sb_rows[:16], 1):
+                lines = [f"{'#':<2} {'Đội':<3} {'Tên':<11} {'Điểm':>5} {'Dài':>3} {'TT'}"]
+                lines.append("-" * 34)
+                for idx, (sc, ln, alv, is_me, t_tag, pname) in enumerate(sb_rows[:16], 1):
                     mark = "*" if is_me else " "
                     st = "Sống" if alv else "Chờ "
-                    lines.append(f"{idx:<2}{mark}{pname[:12]:<12} {sc:>5} {ln:>4} {st}")
+                    lines.append(f"{idx:<2}{mark}{t_tag:<3} {pname[:10]:<10} {sc:>5} {ln:>3} {st}")
                 _set_readonly_text(live_text, "\n".join(lines))
 
         top_rows = metrics["top"]
@@ -439,6 +688,7 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=9006)
     ap.add_argument("--udp-port", type=int, default=None)
     ap.add_argument("--ten", default=None)
+    ap.add_argument("--team", choices=["FFA", "RED", "BLUE"], default="FFA")
     ap.add_argument("--find", action="store_true")
     ap.add_argument("--spectate", action="store_true")
     ap.add_argument("--loss", type=float, default=0.0)
@@ -478,7 +728,7 @@ def main() -> int:
                 return 0
         try:
             net = SnakeClientNet(host, tcp_p, udp_port=udp_p, loss=args.loss)
-            net.join(args.ten, spectate=args.spectate, timeout=5.0)
+            net.join(args.ten, spectate=args.spectate, team=args.team, timeout=5.0)
         except (OSError, TimeoutError, RuntimeError, ConnectionError) as exc:
             root_err = tk.Tk()
             root_err.withdraw()

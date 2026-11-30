@@ -430,6 +430,52 @@ def case_18_gui_selftest_subprocess(host: str, port: int, udp_port: int):
     return ok, proc.stdout.strip() or proc.stderr.strip()
 
 
+def case_19_team_mode_and_team_chat(host: str, port: int, udp_port: int):
+    s_r1, b_r1 = _connect_tcp(host, port)
+    s_r2, b_r2 = _connect_tcp(host, port)
+    s_b1, b_b1 = _connect_tcp(host, port)
+    try:
+        s_r1.sendall(b"JOIN|TeamR1|RED\n")
+        _recv_prefix(s_r1, b_r1, "TOKEN|")
+        s_r2.sendall(b"JOIN|TeamR2|RED\n")
+        _recv_prefix(s_r2, b_r2, "TOKEN|")
+        s_b1.sendall(b"JOIN|TeamB1|BLUE\n")
+        _recv_prefix(s_b1, b_b1, "TOKEN|")
+
+        s_r1.sendall(b"TMSG|chi chien thuat doi do\n")
+        got_r2 = _recv_prefix(s_r2, b_r2, "FROM|TeamR1|team|")
+        s_b1.sendall(b"19|WHO\n")
+        blue_lines = []
+        while True:
+            ln = _recv_line(s_b1, b_b1, timeout=2.0)
+            if ln is None:
+                break
+            blue_lines.append(ln)
+            if ln.startswith("19|OK|"):
+                break
+        ok = ("chi chien thuat" in got_r2) and not any("chi chien thuat" in x for x in blue_lines)
+        return ok, f"Đồng đội nhận {got_r2!r}, đội Xanh không thấy"
+    finally:
+        _quit_raw(s_r1, b_r1)
+        _quit_raw(s_r2, b_r2)
+        _quit_raw(s_b1, b_b1)
+
+
+def case_20_powerup_items_in_udp_state(host: str, port: int, udp_port: int):
+    s, buf, tok, uport, _ = _join_raw(host, port, "ItemWatch")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.settimeout(2.5)
+            udp.sendto(protocol.pack_hello(tok), (host, uport))
+            raw, _ = udp.recvfrom(protocol.MAX_DGRAM)
+            pkt = protocol.unpack_server_dgram(raw)
+            items = pkt.get("items", [])
+            ok = pkt["type"] == protocol.MSG_STATE and len(items) >= 1 and len(raw) <= protocol.MAX_DGRAM
+            return ok, f"STATE có {len(items)} vật phẩm ({len(raw)} B)"
+    finally:
+        _quit_raw(s, buf)
+
+
 CASES = [
     ("01. Tìm server UDP DISCOVER/HERE", case_01_discover),
     ("02. Nén trạng thái 16 rắn <= 1200 B", case_02_codec_16_snakes),
@@ -449,6 +495,8 @@ CASES = [
     ("16. Ngắt kết nối đột ngột dọn phiên đúng 1 lần", case_16_abrupt_tcp_disconnect_cleans_name),
     ("17. Cắt client TCP đọc chậm không nghẽn phòng", case_17_slow_tcp_reader_cut),
     ("18. Chạy snake_client_gui.py --selftest", case_18_gui_selftest_subprocess),
+    ("19. Chơi theo đội (Đỏ/Xanh) & chat nội bộ TMSG", case_19_team_mode_and_team_chat),
+    ("20. Vật phẩm hỗ trợ đồng bộ trong UDP STATE", case_20_powerup_items_in_udp_state),
 ]
 
 

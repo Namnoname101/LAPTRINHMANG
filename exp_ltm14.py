@@ -56,15 +56,14 @@ def _choose_bot_direction(curr_state: dict, pid: int, rng: random.Random) -> int
     for d, (dx, dy) in protocol.DIR_VECTORS.items():
         if d == opp:
             continue
-        nx, ny = hx + dx, hy + dy
-        if not (0 <= nx < protocol.GRID_W and 0 <= ny < protocol.GRID_H):
-            continue
+        nx = (hx + dx) % protocol.GRID_W
+        ny = (hy + dy) % protocol.GRID_H
         if (nx, ny) in occupied:
             continue
         score = 0.0
-        # Look one extra cell ahead to avoid dead-ends
-        nx2, ny2 = nx + dx, ny + dy
-        if not (0 <= nx2 < protocol.GRID_W and 0 <= ny2 < protocol.GRID_H) or (nx2, ny2) in occupied:
+        nx2 = (nx + dx) % protocol.GRID_W
+        ny2 = (ny + dy) % protocol.GRID_H
+        if (nx2, ny2) in occupied:
             score -= 50.0
         if foods:
             nearest = min(abs(nx - fx) + abs(ny - fy) for fx, fy in foods)

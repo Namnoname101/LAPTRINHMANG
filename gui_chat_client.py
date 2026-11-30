@@ -119,9 +119,11 @@ def hien_thi_tieng_viet(line: str) -> str:
     p = line.split("|")
     cmd = p[0]
     if cmd == "FROM":
-        if len(p) >= 4 and p[2] in ("all", "private"):
+        if len(p) >= 4 and p[2] in ("all", "private", "team"):
             if p[2] == "private":
                 return f"{p[1]} (riêng): {'|'.join(p[3:])}"
+            if p[2] == "team":
+                return f"[Đội] {p[1]}: {'|'.join(p[3:])}"
             return f"{p[1]}: {'|'.join(p[3:])}"
         if len(p) >= 3:
             return f"{p[1]}: {'|'.join(p[2:])}"

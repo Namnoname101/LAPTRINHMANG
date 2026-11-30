@@ -57,6 +57,16 @@ EV_DEAD = 1
 EV_SPAWN = 2
 EV_LEAVE = 3
 EV_SCORE = 4
+EV_ITEMS = 5
+
+TEAM_NONE = 0
+TEAM_RED = 1
+TEAM_BLUE = 2
+
+ITEM_SPEED = 1
+ITEM_SHIELD = 2
+ITEM_GOLD = 3
+VALID_ITEMS = (ITEM_SPEED, ITEM_SHIELD, ITEM_GOLD)
 
 _HELLO_STRUCT = struct.Struct('!BQ')
 _INPUT_STRUCT = struct.Struct('!BQIB')
@@ -68,6 +78,7 @@ _SNAKE_BODY_NO_ID_STRUCT = struct.Struct('!BHBBH')
 _DELTA_HDR_STRUCT = struct.Struct('!BIB')
 _DELTA_STEP_STRUCT = struct.Struct('!IBB')
 _COORD_STRUCT = struct.Struct('!BB')
+_ITEM_STRUCT = struct.Struct('!BBB')
 
 def valid_name(name: str) -> bool:
     return bool(name and name == name.strip() and len(name) <= MAX_NAME
@@ -241,8 +252,14 @@ def _pack_snake_body(snake: dict, include_pid: bool) -> bytes:
     alive = 1 if snake.get('alive', False) else 0
     heading = int(snake.get('heading', DIR_RIGHT)) & 0x03
     shield = 1 if snake.get('shield', False) else 0
-    respawn_sec = max(0, min(15, int(snake.get('respawn_sec', 0))))
-    meta = alive | (heading << 1) | (shield << 3) | (respawn_sec << 4)
+    if alive:
+        boost = 1 if snake.get('boost', False) else 0
+        dbl = 1 if snake.get('double_score', False) else 0
+        team = int(snake.get('team', TEAM_NONE)) & 0x03
+        meta = alive | (heading << 1) | (shield << 3) | (boost << 4) | (dbl << 5) | (team << 6)
+    else:
+        respawn_sec = max(0, min(15, int(snake.get('respawn_sec', 0))))
+        meta = alive | (heading << 1) | (respawn_sec << 4)
     score = max(0, min(65535, int(snake.get('score', 0))))
     body = snake.get('body') or []
     if not alive or not body:
@@ -258,8 +275,17 @@ def _pack_snake_body(snake: dict, include_pid: bool) -> bytes:
     for i in range(n_steps):
         x1, y1 = body[i]
         x2, y2 = body[i + 1]
-        code = VECTOR_TO_DIR.get((x2 - x1, y2 - y1))
-        if code is None:
+        mdx = (x2 - x1) % GRID_W
+        mdy = (y2 - y1) % GRID_H
+        if mdx == 1 and mdy == 0:
+            code = DIR_RIGHT
+        elif mdx == GRID_W - 1 and mdy == 0:
+            code = DIR_LEFT
+        elif mdx == 0 and mdy == 1:
+            code = DIR_DOWN
+        elif mdx == 0 and mdy == GRID_H - 1:
+            code = DIR_UP
+        else:
             raise ValueError(f'Non-adjacent snake segments at index {i}: {(x1, y1)} -> {(x2, y2)}')
         packed[i >> 2] |= (code & 0x03) << (6 - 2 * (i & 0x03))
     if include_pid:
@@ -287,17 +313,25 @@ def _unpack_snake_body(data: bytes, offset: int, include_pid: bool, pid_override
     alive = bool(meta & 0x01)
     heading = (meta >> 1) & 0x03
     shield = bool(meta & 0x08)
-    respawn_sec = (meta >> 4) & 0x0F
     if not alive or length == 0:
+        respawn_sec = (meta >> 4) & 0x0F
         return {
             'player_id': pid,
             'alive': False,
             'heading': heading,
             'shield': False,
+            'boost': False,
+            'double_score': False,
+            'team': TEAM_NONE,
             'respawn_sec': respawn_sec,
             'score': score,
             'body': [],
         }, offset
+
+    boost = bool(meta & 0x10)
+    double_score = bool(meta & 0x20)
+    team = (meta >> 6) & 0x03
+    respawn_sec = 0
 
     _validate_coord(hx, hy)
     if length > GRID_W * GRID_H:
@@ -314,9 +348,8 @@ def _unpack_snake_body(data: bytes, offset: int, include_pid: bool, pid_override
     for i in range(n_steps):
         code = (packed[i >> 2] >> (6 - 2 * (i & 0x03))) & 0x03
         dx, dy = DIR_VECTORS[code]
-        cx += dx
-        cy += dy
-        _validate_coord(cx, cy)
+        cx = (cx + dx) % GRID_W
+        cy = (cy + dy) % GRID_H
         body.append((cx, cy))
 
     return {
@@ -324,17 +357,29 @@ def _unpack_snake_body(data: bytes, offset: int, include_pid: bool, pid_override
         'alive': True,
         'heading': heading,
         'shield': shield,
+        'boost': boost,
+        'double_score': double_score,
+        'team': team,
         'respawn_sec': respawn_sec,
         'score': score,
         'body': body,
     }, offset
 
 
-def pack_state(tick: int, server_ms: int, foods: list[tuple[int, int]], snakes: list[dict] | dict[int, dict]) -> bytes:
-    """Pack full authoritative arena snapshot into <= MAX_DGRAM bytes."""
+def pack_state(
+    tick: int,
+    server_ms: int,
+    foods: list[tuple[int, int]],
+    snakes: list[dict] | dict[int, dict],
+    items: list[tuple[int, int, int]] | None = None,
+) -> bytes:
+    """Pack full authoritative arena snapshot (foods, power-up items, snakes) into <= MAX_DGRAM bytes."""
     snake_list = list(snakes.values()) if isinstance(snakes, dict) else list(snakes)
+    item_list = list(items) if items else []
     if len(foods) > 254:
         raise ValueError('Too many food items')
+    if len(item_list) > 32:
+        raise ValueError('Too many power-up items')
     if len(snake_list) > MAX_PLAYERS:
         raise ValueError('Too many snakes')
     out = bytearray(_STATE_HDR_STRUCT.pack(
@@ -343,6 +388,12 @@ def pack_state(tick: int, server_ms: int, foods: list[tuple[int, int]], snakes: 
     for fx, fy in foods:
         _validate_coord(fx, fy)
         out.extend(_COORD_STRUCT.pack(fx, fy))
+    out.append(len(item_list))
+    for ix, iy, itype in item_list:
+        _validate_coord(ix, iy)
+        if itype not in VALID_ITEMS:
+            raise ValueError(f'Invalid item type: {itype}')
+        out.extend(_ITEM_STRUCT.pack(ix, iy, itype))
     for snake in snake_list:
         out.extend(_pack_snake_body(snake, include_pid=True))
     if len(out) > MAX_DGRAM:
@@ -371,13 +422,15 @@ def pack_delta(latest_tick: int, steps: list[dict]) -> bytes:
                 out.extend(_COORD_STRUCT.pack(fx, fy))
         for ev in events:
             op = int(ev['op']) & 0x0F
-            pid = int(ev['player_id']) & 0x0F
+            pid = int(ev.get('player_id', 0)) & 0x0F
             out.append((op << 4) | pid)
             if op == EV_MOVE:
                 d = int(ev['direction']) & 0x03
                 grew = 0x04 if ev.get('grew') else 0x00
                 shield = 0x08 if ev.get('shield') else 0x00
-                out.append(d | grew | shield)
+                boost = 0x10 if ev.get('boost') else 0x00
+                dbl = 0x20 if ev.get('double_score') else 0x00
+                out.append(d | grew | shield | boost | dbl)
             elif op == EV_DEAD:
                 out.append(max(0, min(15, int(ev.get('respawn_sec', 2)))))
             elif op == EV_SPAWN:
@@ -386,6 +439,16 @@ def pack_delta(latest_tick: int, steps: list[dict]) -> bytes:
                 pass
             elif op == EV_SCORE:
                 out.extend(struct.pack('!H', max(0, min(65535, int(ev['score'])))))
+            elif op == EV_ITEMS:
+                ev_items = ev.get('items') or []
+                if len(ev_items) > 32:
+                    raise ValueError('Too many items in EV_ITEMS')
+                out.append(len(ev_items))
+                for ix, iy, itype in ev_items:
+                    _validate_coord(ix, iy)
+                    if itype not in VALID_ITEMS:
+                        raise ValueError(f'Invalid item type: {itype}')
+                    out.extend(_ITEM_STRUCT.pack(ix, iy, itype))
             else:
                 raise ValueError(f'Unknown delta event op: {op}')
     if len(out) > MAX_DGRAM:
@@ -417,13 +480,27 @@ def unpack_server_dgram(data: bytes) -> dict:
             _validate_coord(fx, fy)
             foods.append((fx, fy))
             offset += _COORD_STRUCT.size
+        if offset >= len(data):
+            raise ValueError('Truncated STATE item count')
+        num_items = data[offset]
+        offset += 1
+        if offset + num_items * _ITEM_STRUCT.size > len(data):
+            raise ValueError('Truncated STATE items')
+        items = []
+        for _ in range(num_items):
+            ix, iy, itype = _ITEM_STRUCT.unpack_from(data, offset)
+            _validate_coord(ix, iy)
+            if itype not in VALID_ITEMS:
+                raise ValueError(f'Invalid item type in STATE: {itype}')
+            items.append((ix, iy, itype))
+            offset += _ITEM_STRUCT.size
         snakes = []
         for _ in range(num_snakes):
             snake, offset = _unpack_snake_body(data, offset, include_pid=True)
             snakes.append(snake)
         if offset != len(data):
             raise ValueError('Trailing bytes in STATE datagram')
-        return {'type': MSG_STATE, 'tick': tick, 'server_ms': server_ms, 'foods': foods, 'snakes': snakes}
+        return {'type': MSG_STATE, 'tick': tick, 'server_ms': server_ms, 'foods': foods, 'items': items, 'snakes': snakes}
 
     if msg_type == MSG_DELTA:
         if len(data) < _DELTA_HDR_STRUCT.size:
@@ -465,6 +542,8 @@ def unpack_server_dgram(data: bytes) -> dict:
                         'direction': flags & 0x03,
                         'grew': bool(flags & 0x04),
                         'shield': bool(flags & 0x08),
+                        'boost': bool(flags & 0x10),
+                        'double_score': bool(flags & 0x20),
                     })
                 elif op == EV_DEAD:
                     if offset >= len(data):
@@ -483,6 +562,22 @@ def unpack_server_dgram(data: bytes) -> dict:
                     (score,) = struct.unpack_from('!H', data, offset)
                     offset += 2
                     events.append({'op': EV_SCORE, 'player_id': pid, 'score': score})
+                elif op == EV_ITEMS:
+                    if offset >= len(data):
+                        raise ValueError('Truncated EV_ITEMS count')
+                    n_it = data[offset]
+                    offset += 1
+                    if offset + n_it * _ITEM_STRUCT.size > len(data):
+                        raise ValueError('Truncated EV_ITEMS body')
+                    ev_items = []
+                    for _ in range(n_it):
+                        ix, iy, itype = _ITEM_STRUCT.unpack_from(data, offset)
+                        _validate_coord(ix, iy)
+                        if itype not in VALID_ITEMS:
+                            raise ValueError(f'Invalid item type in EV_ITEMS: {itype}')
+                        ev_items.append((ix, iy, itype))
+                        offset += _ITEM_STRUCT.size
+                    events.append({'op': EV_ITEMS, 'player_id': pid, 'items': ev_items})
                 else:
                     raise ValueError(f'Unknown delta op in datagram: {op}')
             steps.append({'tick': tick_t, 'foods': foods, 'events': events})
@@ -506,11 +601,14 @@ def apply_delta_step(state: dict, step: dict) -> dict:
             snakes_map[pid] = {**s, 'body': list(s.get('body', []))}
 
     foods = list(step['foods']) if step.get('foods') is not None else list(state.get('foods', []))
+    items = list(state.get('items', []))
 
     for ev in step.get('events') or []:
         op = ev['op']
-        pid = ev['player_id']
-        if op == EV_LEAVE:
+        pid = ev.get('player_id', 0)
+        if op == EV_ITEMS:
+            items = list(ev.get('items', []))
+        elif op == EV_LEAVE:
             snakes_map.pop(pid, None)
         elif op == EV_SPAWN:
             s = ev['snake']
@@ -520,6 +618,8 @@ def apply_delta_step(state: dict, step: dict) -> dict:
             if s is not None:
                 s['alive'] = False
                 s['shield'] = False
+                s['boost'] = False
+                s['double_score'] = False
                 s['respawn_sec'] = ev.get('respawn_sec', 2)
                 s['body'] = []
         elif op == EV_MOVE:
@@ -529,8 +629,8 @@ def apply_delta_step(state: dict, step: dict) -> dict:
             d = ev['direction']
             dx, dy = DIR_VECTORS[d]
             hx, hy = s['body'][0]
-            nhx, nhy = hx + dx, hy + dy
-            _validate_coord(nhx, nhy)
+            nhx = (hx + dx) % GRID_W
+            nhy = (hy + dy) % GRID_H
             if ev.get('grew'):
                 s['body'] = [(nhx, nhy)] + s['body']
                 s['score'] = min(65535, int(s.get('score', 0)) + 10)
@@ -538,6 +638,8 @@ def apply_delta_step(state: dict, step: dict) -> dict:
                 s['body'] = [(nhx, nhy)] + s['body'][:-1]
             s['heading'] = d
             s['shield'] = bool(ev.get('shield', False))
+            s['boost'] = bool(ev.get('boost', False))
+            s['double_score'] = bool(ev.get('double_score', False))
         elif op == EV_SCORE:
             s = snakes_map.get(pid)
             if s is not None:
@@ -547,6 +649,7 @@ def apply_delta_step(state: dict, step: dict) -> dict:
         'tick': int(step['tick']),
         'server_ms': state.get('server_ms', 0),
         'foods': foods,
+        'items': items,
         'snakes': list(snakes_map.values()) if was_list else snakes_map,
     }
 

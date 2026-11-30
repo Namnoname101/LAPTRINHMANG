@@ -36,6 +36,23 @@ class TestNetworkResilience(unittest.TestCase):
         exact = snake_net.interpolate_snakes(prev_s, curr_gap, 0.5)
         self.assertEqual(exact[0], [(11.0, 5.0), (10.0, 5.0), (9.0, 5.0)])
 
+        # Per-snake smooth interpolation across wrap boundary must NOT stretch across canvas
+        prev_wrap = [(59, 10), (58, 10), (57, 10)]
+        curr_wrap = [(0, 10), (59, 10), (58, 10)]
+        curr_wrap_state = {
+            "tick": 20, "foods": [], "items": [],
+            "snakes": {0: {"player_id": 0, "alive": True, "heading": 1, "shield": False, "score": 0, "body": curr_wrap}},
+        }
+        now = 100.0
+        motion = {0: (prev_wrap, curr_wrap, now - 0.05, 0.10)}
+        res = snake_net.interpolate_snakes_smooth(curr_wrap_state, motion, now)
+        # Head wrapped 59->0 so it snaps to 0.0 (not 29.5!), trailing segments glide smoothly!
+        self.assertEqual(res[0][0], (0.0, 10.0))
+        self.assertAlmostEqual(res[0][1][0], 58.5, places=6)
+        self.assertAlmostEqual(res[0][1][1], 10.0, places=6)
+        self.assertAlmostEqual(res[0][2][0], 57.5, places=6)
+        self.assertAlmostEqual(res[0][2][1], 10.0, places=6)
+
     def test_state_tracker_drops_stale_recovers_missing_deltas_and_triggers_resync(self):
         eng = snake_engine.SnakeEngine(rng=random.Random(21))
         p0 = eng.add_player("A")
@@ -139,6 +156,38 @@ class TestNetworkResilience(unittest.TestCase):
         self.assertIn("sys.stdout.reconfigure", ucc)
         gui_src = pathlib.Path("snake_client_gui.py").read_text(encoding="utf-8")
         self.assertNotIn("lambda: _discover_err(str(exc))", gui_src)
+
+    def test_team_chat_command_items_and_smooth_motion_tracking(self):
+        from udp_chat_client import to_command
+        from gui_chat_client import hien_thi_tieng_viet
+
+        self.assertEqual(to_command("!tap trung giua"), "TMSG|tap trung giua")
+        self.assertEqual(hien_thi_tieng_viet("FROM|Dai|team|tap trung"), "[Đội] Dai: tap trung")
+
+        srv = snake_server.SnakeServer(host="127.0.0.1", port=0, udp_port=0, db_path=":memory:")
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            c1 = snake_net.SnakeClientNet("127.0.0.1", srv.tcp_port, udp_port=srv.udp_port)
+            try:
+                pid, _ = c1.join("RedRunner", team="RED")
+                self.assertEqual(c1.team, protocol.TEAM_RED)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    _, curr, _, metrics = c1.render_snapshot()
+                    if curr is not None and len(curr.get("items", [])) >= 1 and metrics["tick"] >= 3:
+                        break
+                    time.sleep(0.05)
+                _, curr, _, metrics = c1.render_snapshot()
+                self.assertIsNotNone(curr)
+                self.assertGreaterEqual(len(curr.get("items", [])), 1)
+                self.assertIn("team_scores", metrics)
+                self.assertIn("feed", metrics)
+            finally:
+                c1.close()
+        finally:
+            srv.shutdown()
+            t.join(timeout=3.0)
 
 
 if __name__ == "__main__":

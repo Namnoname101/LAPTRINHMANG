@@ -217,6 +217,56 @@ class TestSnakeServerSecurity(unittest.TestCase):
         self.assertIn("hồi sinh", ok_r)
         tcp.close()
 
+    def test_team_join_team_chat_and_state_items(self):
+        # Red1 and Red2 join RED, Blue1 joins BLUE
+        s_r1 = socket.create_connection(("127.0.0.1", self.port), timeout=3.0)
+        b_r1 = bytearray()
+        s_r1.sendall(b"JOIN|RedOne|RED\n")
+        tok_r1 = _recv_until_prefix(s_r1, b_r1, "TOKEN|")
+        roster_r1 = _recv_until_prefix(s_r1, b_r1, "ROSTER|")
+        r1_data = json.loads(roster_r1.split("|", 1)[1])
+        pid_r1 = tok_r1.split("|")[3]
+        self.assertEqual(r1_data["players"][pid_r1]["team"], protocol.TEAM_RED)
+
+        s_r2 = socket.create_connection(("127.0.0.1", self.port), timeout=3.0)
+        b_r2 = bytearray()
+        s_r2.sendall(b"JOIN|RedTwo|RED\n")
+        _recv_until_prefix(s_r2, b_r2, "TOKEN|")
+
+        s_b1 = socket.create_connection(("127.0.0.1", self.port), timeout=3.0)
+        b_b1 = bytearray()
+        s_b1.sendall(b"JOIN|BlueOne|BLUE\n")
+        tok_b1 = _recv_until_prefix(s_b1, b_b1, "TOKEN|")
+
+        # Red1 sends TMSG -> Red2 receives FROM|RedOne|team|..., Blue1 does NOT
+        s_r1.sendall(b"TMSG|bao ve canh trai\n")
+        tmsg_r2 = _recv_until_prefix(s_r2, b_r2, "FROM|RedOne|team|")
+        self.assertIn("bao ve canh trai", tmsg_r2)
+
+        # Verify Blue1 did not receive team chat by issuing a marker WHO
+        s_b1.sendall(b"55|WHO\n")
+        seen_blue = []
+        while True:
+            ln = _recv_line(s_b1, b_b1, timeout=2.0)
+            seen_blue.append(ln)
+            if ln.startswith("55|OK|"):
+                break
+        self.assertFalse(any("bao ve canh trai" in x for x in seen_blue))
+
+        # Check UDP STATE carries items list
+        tok_int = int(tok_b1.split("|")[1], 16)
+        uport = int(tok_b1.split("|")[2])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.settimeout(2.0)
+            udp.sendto(protocol.pack_hello(tok_int), ("127.0.0.1", uport))
+            raw, _ = udp.recvfrom(protocol.MAX_DGRAM)
+            pkt = protocol.unpack_server_dgram(raw)
+            self.assertEqual(pkt["type"], protocol.MSG_STATE)
+            self.assertGreaterEqual(len(pkt["items"]), 1)
+
+        for s in (s_r1, s_r2, s_b1):
+            s.close()
+
     def test_corrupt_tcp_and_slow_reader_isolated(self):
         slow, slow_buf, _, _, _ = self._join_tcp("Slow")
         slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)

@@ -38,7 +38,7 @@ class TestSnakeEngine(unittest.TestCase):
             self.assertNotIn((fx, fy), seen)
 
     def test_180_reversal_and_rapid_turn_buffer(self):
-        eng = snake_engine.SnakeEngine(rng=random.Random(1))
+        eng = snake_engine.SnakeEngine(rng=random.Random(1), move_stride=1)
         pid = eng.add_player("Alice")
         s = eng.snakes[pid]
         s.body = [(20, 20), (19, 20), (18, 20)]
@@ -77,7 +77,7 @@ class TestSnakeEngine(unittest.TestCase):
         self.assertGreaterEqual(len(eng.foods), 5)
 
     def test_wall_collision_death_and_auto_respawn(self):
-        eng = snake_engine.SnakeEngine(rng=random.Random(5))
+        eng = snake_engine.SnakeEngine(rng=random.Random(5), wrap_walls=False)
         pid = eng.add_player("Wall")
         s = eng.snakes[pid]
         s.body = [(59, 10), (58, 10), (57, 10)]
@@ -184,6 +184,115 @@ class TestSnakeEngine(unittest.TestCase):
         self.assertEqual(cur["snakes"][p0]["body"], exp[p0]["body"])
         self.assertEqual(cur["snakes"][p1]["body"], exp[p1]["body"])
 
+    def test_team_no_friendly_fire_and_team_scores(self):
+        eng = snake_engine.SnakeEngine(rng=random.Random(31), move_stride=1)
+        r1 = eng.add_player("Red1", team=protocol.TEAM_RED)
+        r2 = eng.add_player("Red2", team=protocol.TEAM_RED)
+        b1 = eng.add_player("Blue1", team=protocol.TEAM_BLUE)
+        for pid in (r1, r2, b1):
+            eng.snakes[pid].shield_ticks = 0
+
+        # Red1 crosses directly through teammate Red2 -> both survive!
+        eng.snakes[r1].body = [(10, 10), (9, 10), (8, 10)]
+        eng.snakes[r1].heading = protocol.DIR_RIGHT
+        eng.snakes[r2].body = [(11, 9), (11, 10), (11, 11), (11, 12)]
+        eng.snakes[r2].heading = protocol.DIR_UP
+        # Blue1 crashes into Red2 -> Blue1 dies, Red2 & RED team get +25
+        eng.snakes[b1].body = [(12, 11), (13, 11), (14, 11)]
+        eng.snakes[b1].heading = protocol.DIR_LEFT
+        eng.foods = [(50, 35), (51, 35), (52, 35), (53, 35), (54, 35)]
+        eng.items = []
+
+        eng.step()
+        self.assertTrue(eng.snakes[r1].alive)
+        self.assertTrue(eng.snakes[r2].alive)
+        self.assertFalse(eng.snakes[b1].alive)
+        self.assertEqual(eng.snakes[r2].score, 25)
+        self.assertEqual(eng.team_scores[protocol.TEAM_RED], 25)
+        self.assertEqual(eng.team_scores[protocol.TEAM_BLUE], 0)
+
+    def test_powerups_speed_shield_gold_and_death_loot_drop(self):
+        eng = snake_engine.SnakeEngine(rng=random.Random(41), move_stride=2)
+        p_fast = eng.add_player("Turbo")
+        p_norm = eng.add_player("Normal")
+        sf, sn = eng.snakes[p_fast], eng.snakes[p_norm]
+        sf.shield_ticks = 0
+        sn.shield_ticks = 0
+        sf.body = [(10, 10), (9, 10), (8, 10)]
+        sf.heading = protocol.DIR_RIGHT
+        sn.body = [(10, 20), (9, 20), (8, 20)]
+        sn.heading = protocol.DIR_RIGHT
+        eng.foods = [(50, 35), (51, 35), (52, 35), (53, 35), (54, 35)]
+        eng.items = [(11, 10, protocol.ITEM_SPEED), (13, 10, protocol.ITEM_GOLD)]
+
+        # Tick 1 (odd): both move -> Turbo picks up SPEED at (11,10)
+        eng.step()
+        self.assertEqual(sf.body[0], (11, 10))
+        self.assertEqual(sn.body[0], (11, 20))
+        self.assertGreater(sf.speed_ticks, 0)
+
+        # Tick 2 (even): ONLY Turbo moves (2x speed!), Normal stays at (11,20)
+        eng.step()
+        self.assertEqual(sf.body[0], (12, 10))
+        self.assertEqual(sn.body[0], (11, 20))
+
+        # Tick 3 (odd): Turbo reaches GOLD at (13,10) -> +30 pts, grows +1, double_ticks > 0
+        eng.step()
+        self.assertEqual(sf.body[0], (13, 10))
+        self.assertEqual(sf.score, 30)
+        self.assertEqual(len(sf.body), 4)
+        self.assertGreater(sf.double_ticks, 0)
+
+        # Death via enemy collision drops loot foods onto arena
+        before_foods = len(eng.foods)
+        sn.body = [(30, 20), (29, 20), (28, 20), (27, 20), (26, 20), (25, 20)]
+        sn.heading = protocol.DIR_RIGHT
+        sf.shield_ticks = 0
+        sf.speed_ticks = 0
+        sf.body = [(31, 19), (31, 20), (31, 21), (31, 22)]
+        sf.heading = protocol.DIR_UP
+        # Step until odd move tick (tick 4 even, tick 5 odd)
+        eng.step()
+        res_death = eng.step()
+        self.assertFalse(sn.alive)
+        self.assertTrue(res_death["food_changed"])
+        self.assertGreater(len(eng.foods), before_foods)
+
+    def test_wrap_walls_and_self_overlap_survive_only_enemy_kills(self):
+        eng = snake_engine.SnakeEngine(rng=random.Random(61), move_stride=1)
+        p0 = eng.add_player("Wrapper")
+        p1 = eng.add_player("Enemy")
+        s0, s1 = eng.snakes[p0], eng.snakes[p1]
+        s0.shield_ticks = 0
+        s1.shield_ticks = 0
+        eng.foods = [(40, 30), (41, 30), (42, 30), (43, 30), (44, 30)]
+        eng.items = []
+
+        # 1. Cross right wall (59, 10) -> wraps to (0, 10), stays alive!
+        s0.body = [(59, 10), (58, 10), (57, 10)]
+        s0.heading = protocol.DIR_RIGHT
+        s1.body = [(20, 20), (19, 20), (18, 20)]
+        s1.heading = protocol.DIR_RIGHT
+        eng.step()
+        self.assertTrue(s0.alive)
+        self.assertEqual(s0.body[0], (0, 10))
+
+        # 2. Overlap own body -> stays alive!
+        s0.body = [(10, 10), (11, 10), (11, 11), (10, 11), (9, 11), (9, 10)]
+        s0.heading = protocol.DIR_DOWN  # moves onto (10, 11) which is own body
+        eng.step()
+        self.assertTrue(s0.alive)
+        self.assertEqual(s0.body[0], (10, 11))
+
+        # 3. Crash into enemy body -> dies!
+        s0.body = [(20, 25), (19, 25), (18, 25)]
+        s0.heading = protocol.DIR_RIGHT
+        s1.body = [(21, 24), (21, 25), (21, 26), (21, 27)]
+        s1.heading = protocol.DIR_UP
+        eng.step()
+        self.assertFalse(s0.alive)
+        self.assertTrue(s1.alive)
+
     def test_delta_replay_matches_snapshot_for_200_ticks(self):
         rng = random.Random(99)
         eng = snake_engine.SnakeEngine(rng=rng)
@@ -193,6 +302,7 @@ class TestSnakeEngine(unittest.TestCase):
             "tick": cur["tick"],
             "server_ms": 0,
             "foods": cur["foods"],
+            "items": cur["items"],
             "snakes": {s["player_id"]: s for s in cur["snakes"]},
         }
         for _ in range(200):
@@ -205,6 +315,7 @@ class TestSnakeEngine(unittest.TestCase):
         expected = eng.snapshot_dict()
         self.assertEqual(cur["tick"], expected["tick"])
         self.assertEqual(cur["foods"], expected["foods"])
+        self.assertEqual(cur["items"], expected["items"])
         exp_map = {s["player_id"]: s for s in expected["snakes"]}
         self.assertEqual(set(cur["snakes"].keys()), set(exp_map.keys()))
         for pid, es in exp_map.items():
@@ -212,6 +323,8 @@ class TestSnakeEngine(unittest.TestCase):
             self.assertEqual(cs["alive"], es["alive"])
             self.assertEqual(cs["score"], es["score"])
             self.assertEqual(cs["shield"], es["shield"])
+            self.assertEqual(cs["boost"], es["boost"])
+            self.assertEqual(cs["double_score"], es["double_score"])
             self.assertEqual(cs["body"], es["body"])
 
     def test_leaderboard_store_persistence(self):

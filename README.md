@@ -18,13 +18,16 @@
 
 ### 1. Chạy Server trò chơi (TCP & UDP cổng 9006)
 ```bash
-python snake_server.py --host 0.0.0.0 --port 9006 --max-client 200 --loss 0
+python snake_server.py --host 0.0.0.0 --port 9006 --max-client 200 --loss 0 --walls wrap
 ```
+*(Mặc định `--walls wrap`: rắn xuyên qua 4 cạnh sang bờ đối diện, đè thân mình không chết, chỉ chết khi đâm đối thủ; truyền `--walls solid` nếu muốn bật chế độ tường cứng truyền thống.)*
 
 ### 2. Chạy Client giao diện Tkinter
-- Kết nối trực tiếp:
+- Kết nối trực tiếp (Tự do hoặc chọn Đội Đỏ / Đội Xanh):
 ```bash
 python snake_client_gui.py --host 127.0.0.1 --port 9006 --ten Khoi
+python snake_client_gui.py --host 127.0.0.1 --port 9006 --ten Dai --team RED
+python snake_client_gui.py --host 127.0.0.1 --port 9006 --ten Linh --team BLUE
 ```
 - Tự tìm server trong LAN bằng UDP broadcast:
 ```bash
@@ -63,3 +66,4 @@ python exp_ltm14.py --spawn-server --duration 120 --losses 0,0.1,0.3
 ## Tài khoản / Tên thử nghiệm mẫu
 - Không dùng mật khẩu cố định; vào trực tiếp bằng tên hợp lệ (1–20 ký tự, không chứa `|`, không trùng người đang trực tuyến), ví dụ: `Khoi`, `Linh`, `Tuan`, `Kiem`, `Dai`.
 - Điều khiển rắn bằng phím mũi tên hoặc `W/A/S/D`; phím `Space`/`R` để xin hồi sinh nhanh; `Esc` để đưa con trỏ từ khung chat về sân chơi.
+- **Tính năng mở rộng đã cài đặt:** Nội suy mượt 30 fps; chơi theo đội (`RED`/`BLUE`, không tự cắn đồng đội, tỉ số tổng đội, chat đội `!nội dung`); 3 vật phẩm hỗ trợ (`⚡ Tăng tốc 2x`, `[S] Khiên giáp`, `★ Mồi Vàng +30 & X2 điểm`); rơi mồi khi rắn chết & Kill Feed trên sân.
